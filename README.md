@@ -1,6 +1,6 @@
-# tkn-youtube-note: Tkn YouTube Note Pipeline
+# Tkn YouTube Note Pipeline — YouTube 動画の字幕から要約ノートを作る CLI
 
-YouTube 動画の URL を1つ渡すと、字幕を取得して保存し、生成AIで要約した Markdown ノートを作る CLI です。
+`tkn-youtube-note` に YouTube 動画の URL を1つ渡すと、字幕を取得して保存し、生成AIで要約した Markdown ノートを作ります。
 
 - **何が得られるか**：論点別に整理された要約ノートと、字幕全文を読みやすく整えた文字起こしノート。要点には動画の該当時刻へのリンクが付くので、元の発言をすぐ確認できます。
 - **何を使うか**：字幕の取得に [yt-dlp](https://github.com/yt-dlp/yt-dlp)、要約に生成AI（既定は Codex CLI。Claude Code・GitHub Copilot・Ollama・Azure OpenAI なども選択可）。
