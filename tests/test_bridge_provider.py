@@ -1,4 +1,5 @@
 import json
+from importlib.metadata import version
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -86,7 +87,7 @@ def test_structured_generation_preserves_resources_and_record(backend, summary_p
     assert record["profile_name"] == "codex-default"
     assert record["requested_model"] == "requested-model"
     assert record["response_model"] == "reported-model"
-    assert record["bridge_version"] == "0.10.0"
+    assert record["bridge_version"] == version("tkn-genai-bridge")
     assert len(record["generation_settings_sha256"]) == 64
     assert record["usage"]["input_tokens"] == 120
     assert record["cost_estimate"]["amount"] is None

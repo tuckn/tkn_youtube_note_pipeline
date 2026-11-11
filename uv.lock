@@ -2336,8 +2336,8 @@ wheels = [
 
 [[package]]
 name = "tkn-genai-bridge"
-version = "0.10.0"
-source = { url = "https://github.com/tuckn/tkn_genai_bridge/archive/9cf534e47159901c3bb05bb802695fad746cc338.zip" }
+version = "0.11.0"
+source = { url = "https://github.com/tuckn/tkn_genai_bridge/archive/27ac8e48c8038ee86e029f5b845cd41f6da121af.zip" }
 dependencies = [
     { name = "azure-identity" },
     { name = "httpx" },
@@ -2348,7 +2348,7 @@ dependencies = [
     { name = "pyyaml" },
     { name = "referencing" },
 ]
-sdist = { hash = "sha256:a32e933e4363030f5c135dc56b91ce23e48d1cb04099e0bb1060acdeda0af58e" }
+sdist = { hash = "sha256:2e9633fb0377d75ca18dc598bb90c6b07fe3a3aa0b58dbe87adb7243ab3b7149" }
 
 [package.metadata]
 requires-dist = [
@@ -2613,7 +2613,7 @@ requires-dist = [
     { name = "jsonschema", specifier = ">=4.23,<5" },
     { name = "pydantic", specifier = ">=2.10,<3" },
     { name = "pyyaml", specifier = ">=6.0,<7" },
-    { name = "tkn-genai-bridge", url = "https://github.com/tuckn/tkn_genai_bridge/archive/9cf534e47159901c3bb05bb802695fad746cc338.zip" },
+    { name = "tkn-genai-bridge", url = "https://github.com/tuckn/tkn_genai_bridge/archive/27ac8e48c8038ee86e029f5b845cd41f6da121af.zip" },
     { name = "yt-dlp", extras = ["curl-cffi"], specifier = ">=2026.8.19" },
 ]
 

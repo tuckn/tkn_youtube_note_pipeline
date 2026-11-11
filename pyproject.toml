@@ -15,7 +15,7 @@ dependencies = [
   "jsonschema>=4.23,<5",
   "pydantic>=2.10,<3",
   "PyYAML>=6.0,<7",
-  "tkn-genai-bridge @ https://github.com/tuckn/tkn_genai_bridge/archive/9cf534e47159901c3bb05bb802695fad746cc338.zip",
+  "tkn-genai-bridge @ https://github.com/tuckn/tkn_genai_bridge/archive/27ac8e48c8038ee86e029f5b845cd41f6da121af.zip",
   "yt-dlp[curl-cffi]>=2026.8.19",
 ]
 
