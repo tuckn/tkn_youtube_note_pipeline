@@ -4,7 +4,9 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from app_config import write_app_config
 from tkn_genai_bridge import (
+    Profile,
     ProviderError,
     ResponseMetadata,
     Runtime,
@@ -49,8 +51,8 @@ def backend(monkeypatch):
     )
     runtimes = []
 
-    def runtime(profile):
-        value = Runtime(profile, backend=fake)
+    def runtime(profile, **kwargs):
+        value = Runtime(profile, backend=fake, **kwargs)
         runtimes.append(value)
         return value
 
@@ -59,11 +61,8 @@ def backend(monkeypatch):
     return fake
 
 
-def shared_profile(tmp_path, **settings):
-    (tmp_path / "bridge.yaml").write_text(
-        json.dumps({"schema_version": "1.1.0", "profiles": {"test": settings}}),
-        encoding="utf-8",
-    )
+def inline(**settings) -> BridgeProvider:
+    return BridgeProvider(Profile(**settings), profile_name="test")
 
 
 @pytest.mark.parametrize("summary_profile", ["default-ja", "default-en"])
@@ -84,7 +83,10 @@ def test_structured_generation_preserves_resources_and_record(backend, summary_p
     assert result.output_schema_sha256 == provider.profile.output_schema.sha256
     assert result.template_sha256 == provider.profile.template.sha256
     record = result.generation_record
-    assert record["profile_name"] == "codex-default"
+    # The built-in default connection: GPT-6.2 Sol through the Codex CLI.
+    assert connection.provider == "codex"
+    assert connection.timeout_seconds == 1800
+    assert record["profile_name"] == "codex-gpt62sol"
     assert record["requested_model"] == "requested-model"
     assert record["response_model"] == "reported-model"
     assert record["bridge_version"] == version("tkn-genai-bridge")
@@ -107,9 +109,8 @@ def test_structured_generation_preserves_resources_and_record(backend, summary_p
         }),
     ],
 )
-def test_shared_profiles_select_backend(backend, tmp_path, provider, name, extra):
-    shared_profile(tmp_path, provider=provider, model="fixture-model", **extra)
-    result = BridgeProvider("test").generate(request())
+def test_inline_profiles_select_backend(backend, provider, name, extra):
+    result = inline(provider=provider, model="fixture-model", **extra).generate(request())
     assert backend.generate.call_args.args[0].provider == provider
     assert result.provider == provider
     assert result.generator == f"{name} (reported-model)"
@@ -120,27 +121,26 @@ def test_shared_profiles_select_backend(backend, tmp_path, provider, name, extra
 def test_missing_response_model_uses_requested_model_without_inventing_usage(backend, model):
     backend.generate.return_value.response_model = None
     backend.generate.return_value.usage = Usage()
-    result = BridgeProvider(model=model).generate(request())
+    result = inline(provider="codex", model=model).generate(request())
     assert result.generator == (f"Codex ({model})" if model else "Codex")
     assert result.generation_record["usage"]["input_tokens"] is None
     assert result.generation_record["response_model"] is None
 
 
-def test_shared_settings_overrides_and_project_isolation(
-    backend, tmp_path, monkeypatch,
-):
-    shared_profile(tmp_path, provider="codex", model="shared-model", timeout_seconds=77.0)
-    project = tmp_path / ".tkn" / "config.yaml"
-    project.parent.mkdir()
-    project.write_text("generation:\n  summary_profile: default-en\n", encoding="utf-8")
+def test_inline_settings_and_overrides_ignore_bridge_files(backend, tmp_path, monkeypatch):
+    # Bridge's own user and CWD files must not change an inline connection.
+    (tmp_path / "bridge.yaml").write_text("schema_version: '1.1.0'\nprofiles: {}\n")
+    (tmp_path / ".tkn").mkdir()
+    (tmp_path / ".tkn" / "genai_bridge.yaml").write_text("not: [valid\n")
     monkeypatch.chdir(tmp_path)
-    provider = BridgeProvider("test")
+    provider = inline(provider="codex", model="inline-model", timeout_seconds=77.0)
     assert provider.plan()["timeout_seconds"] == 77
-    assert provider.plan()["model"] == "shared-model"
+    assert provider.plan()["model"] == "inline-model"
+    assert provider.plan()["profile_name"] == "test"
     assert "token_estimate" not in provider.plan()
     overridden = BridgeProvider(
-        "test", model="override-model", timeout_seconds=42,
-        overrides={"cli": {"executable": "fixture-codex"}},
+        Profile(provider="codex", cli={"executable": "fixture-codex"}),
+        profile_name="test", model="override-model", timeout_seconds=42,
     )
     overridden.generate(request())
     connection = backend.generate.call_args.args[0]
@@ -149,14 +149,14 @@ def test_shared_settings_overrides_and_project_isolation(
     assert connection.cli.executable == "fixture-codex"
 
 
-def test_plan_is_offline_and_validates_missing_profiles(backend, monkeypatch):
+def test_plan_is_offline_and_rejects_invalid_overrides(backend, monkeypatch):
     monkeypatch.setattr("subprocess.run", Mock(side_effect=AssertionError("external process")))
     plan = BridgeProvider().plan(request())
     assert plan["will_call_provider"] is False
     assert plan["token_estimate"]["input_tokens"] > 0
     backend.generate.assert_not_called()
-    with pytest.raises(ProviderExecutionError, match="profile"):
-        BridgeProvider("missing").plan(request())
+    with pytest.raises(ProviderExecutionError, match="invalid GenAI profile override"):
+        BridgeProvider(timeout_seconds=-1).plan(request())
 
 
 def test_bridge_failure_preserves_partial_usage_and_http_details(backend):
@@ -224,8 +224,8 @@ def test_pipeline_report_and_note_reuse(backend, source_setup, monkeypatch):
     assert metadata["generator"] == "Codex (reported-model)"
     original = stage.path.read_bytes()
     monkeypatch.setattr(
-        "youtube_note_pipeline.providers.bridge.load_profile",
-        Mock(side_effect=AssertionError("reused notes need no Bridge configuration")),
+        "youtube_note_pipeline.providers.bridge.Runtime",
+        Mock(side_effect=AssertionError("reused notes need no GenAI runtime")),
     )
     for dry_run in (False, True):
         reused = pipeline.build_summary(
@@ -239,8 +239,7 @@ def test_pipeline_report_and_note_reuse(backend, source_setup, monkeypatch):
 @pytest.mark.parametrize("command", ["build-summary", "ingest"])
 def test_failure_record_reaches_cli_report(backend, source_setup, monkeypatch, capsys, command):
     config, source = source_setup
-    path = source.parent / "app.yaml"
-    path.write_text(json.dumps(config.model_dump(mode="json")), encoding="utf-8")
+    path = write_app_config(source.parent / "app.yaml", config)
     monkeypatch.setattr("youtube_note_pipeline.config.global_config_path", lambda: path)
     monkeypatch.setattr(
         pipeline, "run_acquire",
@@ -267,7 +266,8 @@ def test_dry_run_records_full_plan_without_writes(backend, source_setup):
     config, source = source_setup
     stage = pipeline.build_summary(source, config.summary_root, BridgeProvider(), dry_run=True)
     assert stage.details["bridge_plan"]["will_call_provider"] is False
-    assert stage.details["bridge_plan"]["profile_name"] == "codex-default"
+    assert stage.details["bridge_plan"]["profile_name"] == "codex-gpt62sol"
+    assert stage.details["bridge_plan"]["model"] == "gpt-6.2-sol"
     assert not config.summary_root.exists()
     assert not config.reports_root.exists()
     backend.generate.assert_not_called()
@@ -277,21 +277,64 @@ def test_cli_profile_override_and_invalid_dry_run_are_read_only(
     backend, source_setup, tmp_path, monkeypatch, capsys,
 ):
     config, source = source_setup
-    config_path = tmp_path / "app.yaml"
-    config_path.write_text(json.dumps(config.model_dump(mode="json")), encoding="utf-8")
+    config_path = write_app_config(tmp_path / "app.yaml", config, genai_profiles={
+        "test": {"provider": "codex", "model": "inline-model", "timeout_seconds": 90},
+    })
     monkeypatch.setattr("youtube_note_pipeline.config.global_config_path", lambda: config_path)
-    shared_profile(tmp_path, provider="codex", model="shared-model", timeout_seconds=90.0)
     base = [
         "--json", "build-summary", str(source), "--config", str(config_path),
         "--dry-run", "--quiet",
     ]
-    assert cli.main([*base, "--bridge-profile", "test", "--model", "cli-model"]) == 0
+    assert cli.main([*base, "--genai-profile", "test", "--model", "cli-model"]) == 0
     plan = json.loads(capsys.readouterr().out)["details"]["bridge_plan"]
     assert plan["profile_name"] == "test"
     assert plan["model"] == "cli-model"
     assert plan["timeout_seconds"] == 90
-    assert cli.main([*base, "--bridge-profile", "missing"]) == 1
-    assert "profile" in capsys.readouterr().err
+    assert cli.main([*base, "--genai-profile", "missing"]) == 1
+    assert "genai_profiles" in capsys.readouterr().err
     assert not config.summary_root.exists()
     assert not config.reports_root.exists()
     backend.generate.assert_not_called()
+
+
+def test_ingest_uses_only_the_selected_source(backend, tmp_path, monkeypatch, capsys):
+    def folders(name):
+        return {
+            kind: {"dir": str(tmp_path / name / kind)}
+            for kind in ("raw", "source_notes", "summary_notes")
+        }
+
+    config_path = write_app_config(
+        tmp_path / "app.yaml",
+        state_dir=str(tmp_path / "state"),
+        sources={"a": folders("a"), "b": {**folders("b"), "generation": {"profile": "english"}}},
+        genai_profiles={"b-connection": {"provider": "claude-code", "model": "b-model"}},
+        generation={"profiles": {
+            "english": {"genai_profile": "b-connection", "prompt_profile": "default-en"},
+        }},
+    )
+    monkeypatch.setattr(
+        "youtube_note_pipeline.config.global_config_path", lambda: tmp_path / "missing.yaml",
+    )
+    monkeypatch.setattr(
+        pipeline, "acquire",
+        lambda url, raw_root, languages, refresh: import_raw(
+            FIXTURES / "metadata.info.json", FIXTURES / "captions.ja.json3", raw_root,
+        ),
+    )
+    assert cli.main([
+        "ingest", "https://youtu.be/TESTVID0001", "--source", "b",
+        "--config", str(config_path), "--json", "--quiet",
+    ]) == 0
+    result = json.loads(capsys.readouterr().out)
+    connection = backend.generate.call_args.args[0]
+    assert backend.generate.call_count == 1
+    assert (connection.provider, connection.model) == ("claude-code", "b-model")
+    assert backend.runtimes[0].profile_name == "b-connection"
+    for kind in ("raw", "source_notes", "summary_notes"):
+        assert any((tmp_path / "b" / kind).rglob("*.*"))
+    assert not (tmp_path / "a").exists()
+    assert Path(result["path"]).is_relative_to(tmp_path / "b" / "summary_notes")
+    metadata, _ = split_note(Path(result["path"]).read_text(encoding="utf-8"))
+    assert metadata["generator"] == "Claude Code (reported-model)"
+    assert len(list((tmp_path / "state" / "reports").glob("*.json"))) == 1

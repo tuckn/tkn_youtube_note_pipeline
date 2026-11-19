@@ -466,11 +466,8 @@ def build_summary(
 
 
 def _provider(config: PipelineConfig) -> SummaryProvider:
-    selected = config.generation.selected
     return BridgeProvider(
-        selected.bridge_profile,
-        config.summary_profile,
-        overrides=selected.overrides,
+        config.connection, config.prompt_profile, profile_name=config.genai_profile,
     )
 
 

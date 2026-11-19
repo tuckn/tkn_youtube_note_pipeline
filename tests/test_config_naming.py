@@ -28,23 +28,29 @@ def test_config_precedence(tmp_path: Path, monkeypatch) -> None:
     )
     cwd_config = tmp_path / ".tkn" / "config.yaml"
     cwd_config.parent.mkdir()
-    cwd_config.write_text("generation:\n  summary_profile: default-en\nraw_root: cwd-raw\n")
+    cwd_config.write_text(
+        'schema_version: "2.0.0"\n'
+        "generation:\n  profiles:\n    default:\n      prompt_profile: default-en\n"
+        "sources:\n  youtube:\n    raw:\n      dir: cwd-raw\n"
+    )
     explicit = tmp_path / "explicit.yaml"
     explicit.write_text(
-        "generation:\n  summary_profile: default-ja\nsource_root: explicit-source\n"
+        'schema_version: "2.0.0"\n'
+        "generation:\n  profiles:\n    default:\n      prompt_profile: default-ja\n"
+        "sources:\n  youtube:\n    source_notes:\n      dir: explicit-source\n"
     )
     resolved = resolve_config(
         cwd=tmp_path,
         explicit_config=explicit,
-        overrides={"raw_root": tmp_path / "cli-raw"},
+        overrides={"genai_profile": "claude-default"},
     )
-    assert resolved.config.generation.summary_profile == "default-ja"
-    assert resolved.config.raw_root == tmp_path / "cli-raw"
+    assert resolved.config.prompt_profile == "default-ja"
+    assert resolved.config.genai_profile == "claude-default"
+    assert resolved.config.raw_root == tmp_path / ".tkn" / "cwd-raw"
     assert resolved.config.source_root == tmp_path / "explicit-source"
     assert resolved.config.summary_root == configured_root / "data" / "summary"
     assert resolved.config.reports_root == configured_root / "state" / "reports"
-    assert str(cwd_config) in resolved.sources
-    assert resolved.sources[-1] == "CLI options"
+    assert resolved.sources == ["built-in defaults", str(cwd_config), str(explicit), "CLI options"]
 
 
 def test_user_directory_layout(tmp_path: Path, monkeypatch) -> None:
@@ -67,7 +73,7 @@ def test_removed_summary_prompt_config_is_rejected(
     )
 
     explicit = tmp_path / "explicit.yaml"
-    explicit.write_text("summary_prompt: custom.md\n", encoding="utf-8")
+    explicit.write_text('schema_version: "2.0.0"\nsummary_prompt: custom.md\n', encoding="utf-8")
 
     with pytest.raises(ValueError, match="summary_prompt"):
         resolve_config(cwd=tmp_path, explicit_config=explicit)
@@ -79,7 +85,11 @@ def test_summary_profile_can_be_selected_from_config(tmp_path: Path, monkeypatch
         lambda: tmp_path / "missing-global.yaml",
     )
     explicit = tmp_path / "explicit.yaml"
-    explicit.write_text("generation:\n  summary_profile: default-en\n", encoding="utf-8")
+    explicit.write_text(
+        'schema_version: "2.0.0"\n'
+        "generation:\n  profiles:\n    default:\n      prompt_profile: default-en\n",
+        encoding="utf-8",
+    )
 
     resolved = resolve_config(cwd=tmp_path, explicit_config=explicit)
 
@@ -93,9 +103,13 @@ def test_unknown_summary_profile_is_rejected(tmp_path: Path, monkeypatch) -> Non
         lambda: tmp_path / "missing-global.yaml",
     )
     explicit = tmp_path / "explicit.yaml"
-    explicit.write_text("generation:\n  summary_profile: custom\n", encoding="utf-8")
+    explicit.write_text(
+        'schema_version: "2.0.0"\n'
+        "generation:\n  profiles:\n    default:\n      prompt_profile: custom\n",
+        encoding="utf-8",
+    )
 
-    with pytest.raises(ValueError, match="summary_profile must be one of"):
+    with pytest.raises(ValueError, match="prompt_profile must be one of"):
         resolve_config(cwd=tmp_path, explicit_config=explicit)
 
 

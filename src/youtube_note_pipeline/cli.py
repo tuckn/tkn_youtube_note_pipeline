@@ -17,8 +17,10 @@ from youtube_note_pipeline import __version__
 from youtube_note_pipeline import config as configuration
 from youtube_note_pipeline.config import (
     PipelineConfig,
+    ResolvedConfig,
     initialize_user_config,
-    public_config,
+    public_selection,
+    public_settings,
     resolve_config,
 )
 from youtube_note_pipeline.console_logging import ColorFormatter, log_success, supports_color
@@ -83,20 +85,39 @@ def _configure_console_encoding() -> None:
             reconfigure(encoding="utf-8", errors="backslashreplace")
 
 
+def _config_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--config", type=Path, help="additional config.yaml (highest file priority)",
+    )
+    parser.add_argument(
+        "--source",
+        help="select a name in sources (default: default_source, or the only source)",
+    )
+
+
 def _common(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--config", type=Path)
-    parser.add_argument("--raw-root", type=Path)
-    parser.add_argument("--source-root", type=Path)
-    parser.add_argument("--summary-root", type=Path)
-    parser.add_argument("--reports-root", type=Path)
-    parser.add_argument("--profile", help="select a name in generation.profiles")
-    parser.add_argument("--bridge-profile", help="override the selected shared Bridge profile")
-    parser.add_argument("--model", help="override the model in the selected Bridge profile")
+    _config_options(parser)
+    parser.add_argument(
+        "--profile",
+        help="select a name in generation.profiles (default: the source's generation.profile, "
+        "then generation.default_profile)",
+    )
+    parser.add_argument(
+        "--genai-profile", help="select a name in genai_profiles instead of the profile's own",
+    )
+    parser.add_argument("--model", help="override the model of the selected GenAI profile")
     parser.add_argument(
         "--provider-timeout-seconds", type=float,
-        help="override the Bridge timeout (seconds, greater than 0 and at most 86400)",
+        help="override the GenAI timeout (seconds, greater than 0 and at most 86400)",
     )
-    parser.add_argument("--summary-profile", choices=BUILT_IN_SUMMARY_PROFILES)
+    parser.add_argument(
+        "--prompt-profile", choices=BUILT_IN_SUMMARY_PROFILES,
+        help="override the summary prompt profile of the selected generation profile",
+    )
+    parser.add_argument(
+        "--state-dir", type=Path,
+        help="override state_dir for this run; run reports are written to <state-dir>/reports",
+    )
     _result_options(parser)
 
 
@@ -119,10 +140,7 @@ def _verbosity(parser: argparse.ArgumentParser) -> None:
 
 
 def _inventory_options(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--config", type=Path)
-    parser.add_argument("--raw-root", type=Path)
-    parser.add_argument("--source-root", type=Path)
-    parser.add_argument("--summary-root", type=Path)
+    _config_options(parser)
     _result_options(parser)
 
 
@@ -257,18 +275,21 @@ def _resolved(args: argparse.Namespace) -> Any:
     overrides = {
         key: getattr(args, key, None)
         for key in (
-            "raw_root",
-            "source_root",
-            "summary_root",
-            "reports_root",
-            "bridge_profile",
+            "source",
             "profile",
+            "genai_profile",
             "model",
-            "summary_profile",
             "provider_timeout_seconds",
+            "prompt_profile",
+            "state_dir",
         )
     }
-    return resolve_config(explicit_config=getattr(args, "config", None), overrides=overrides)
+    return resolve_config(
+        explicit_config=getattr(args, "config", None),
+        overrides=overrides,
+        # config list shows the settings even when no source can be selected.
+        require_selection=args.command != "config",
+    )
 
 
 def _result(args: argparse.Namespace, payload: dict[str, Any], exit_code: int = 0) -> int:
@@ -308,12 +329,63 @@ def _targets(args: argparse.Namespace, config: PipelineConfig | None) -> dict[st
     if args.command == "config" and getattr(args, "config_command", "") == "init":
         targets["config"] = str(configuration.global_config_path())
     if config is not None:
+        targets["source"] = config.source
         for name in ("raw_root", "source_root", "summary_root", "reports_root"):
             targets[name] = str(getattr(config, name))
     else:
         targets.setdefault("user_config", str(configuration.global_config_path()))
         targets["cwd_config"] = str(Path.cwd() / ".tkn" / "config.yaml")
     return targets
+
+
+def _config_payload(resolved: ResolvedConfig) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "sources": resolved.sources,
+        "values": public_settings(resolved.settings),
+    }
+    config = resolved.config
+    if config is None:
+        logger.warning("No source is selected: %s", resolved.selection_error)
+        payload["selection_error"] = resolved.selection_error
+    else:
+        profile = load_summary_profile(config.prompt_profile)
+        prompt = profile.prompt
+        payload["selected"] = public_selection(config)
+        payload["selected_from"] = resolved.selection_sources
+        payload["prompt_profile_details"] = {
+            "name": profile.name,
+            "source": profile.source,
+            "sha256": profile.sha256,
+            "prompt": {
+                "source": prompt.source,
+                "id": prompt.prompt_id,
+                "version": prompt.version,
+                "sha256": prompt.sha256,
+            },
+            "output_schema": {
+                "source": profile.output_schema.source,
+                "id": profile.output_schema.resource_id,
+                "version": profile.output_schema.version,
+                "sha256": profile.output_schema.sha256,
+            },
+            "template": {
+                "source": profile.template.source,
+                "id": profile.template.resource_id,
+                "version": profile.template.version,
+                "sha256": profile.template.sha256,
+                "note_schema_version": profile.template.note_schema_version,
+            },
+        }
+        payload["generationResolved"] = provider_for_config(config).plan() | {
+            "source": config.source,
+            "generation_profile": config.generation_profile,
+            "genai_profile": config.genai_profile,
+            "prompt_profile": config.prompt_profile,
+        }
+    payload["winning_sources"] = resolved.winning_sources
+    payload["source_schema_versions"] = resolved.source_schema_versions
+    payload["effective_schema_version"] = resolved.settings.schema_version
+    return payload
 
 
 def _error_message(exc: Exception) -> str:
@@ -358,8 +430,13 @@ def main(argv: list[str] | None = None) -> int:
             path, status = initialize_user_config(dry_run=args.dry_run)
             return _result(args, {"status": status, "path": str(path)})
         resolved = _resolved(args)
-        config = resolved.config
         logger.debug("Configuration sources: %s", ", ".join(resolved.sources))
+        if args.command == "config":
+            logger.info("Showing resolved configuration")
+            return _result(args, _config_payload(resolved))
+        if resolved.config is None:
+            raise ValueError(resolved.selection_error or "no source is selected")
+        config = resolved.config
         if args.command == "migrate-notes":
             plan = plan_migration(
                 config.source_root, config.summary_root, authors_only=args.authors_only
@@ -427,48 +504,6 @@ def main(argv: list[str] | None = None) -> int:
                 "details": stage.details,
                 "counts": {"require_force" if exit_code else stage.status: 1},
             }, exit_code)
-        if args.command == "config":
-            logger.info("Showing resolved configuration")
-            profile = load_summary_profile(config.summary_profile)
-            prompt = profile.prompt
-            values = public_config(config)
-            generation_resolved = provider_for_config(config).plan() | {
-                "active_profile": config.generation.active_profile,
-                "summary_profile": config.summary_profile,
-            }
-            values["summary_profile_details"] = {
-                "name": profile.name,
-                "source": profile.source,
-                "sha256": profile.sha256,
-                "prompt": {
-                    "source": prompt.source,
-                    "id": prompt.prompt_id,
-                    "version": prompt.version,
-                    "sha256": prompt.sha256,
-                },
-                "output_schema": {
-                    "source": profile.output_schema.source,
-                    "id": profile.output_schema.resource_id,
-                    "version": profile.output_schema.version,
-                    "sha256": profile.output_schema.sha256,
-                },
-                "template": {
-                    "source": profile.template.source,
-                    "id": profile.template.resource_id,
-                    "version": profile.template.version,
-                    "sha256": profile.template.sha256,
-                    "note_schema_version": profile.template.note_schema_version,
-                },
-            }
-            config_payload = {
-                "sources": resolved.sources,
-                "values": values,
-                "generationResolved": generation_resolved,
-                "winning_sources": resolved.winning_sources,
-                "source_schema_versions": resolved.source_schema_versions,
-                "effective_schema_version": config.schema_version,
-            }
-            return _result(args, config_payload)
         if args.command == "ingest":
             stages, report = ingest(
                 args.video_url,

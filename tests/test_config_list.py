@@ -59,23 +59,28 @@ def test_config_list_output_and_read_only_defaults(tmp_path, monkeypatch, capsys
     if options:
         payload = json.loads(captured.out)
         assert payload["sources"] == ["built-in defaults"]
-        assert payload["effective_schema_version"] == "1.0.0"
+        assert payload["effective_schema_version"] == "2.0.0"
         assert payload["source_schema_versions"] == []
-        assert payload["winning_sources"]["raw_root"] == "built-in defaults"
+        assert payload["winning_sources"]["sources"] == "built-in defaults"
+        assert payload["selected"]["source"] == "default"
+        assert payload["selected_from"]["source"] == "built-in defaults (no sources defined)"
     else:
         lines = captured.out.splitlines()
         raw_root = tmp_path / "absent-home/.tkn/youtube_note_pipeline/data/raw"
-        assert f"values.raw_root={raw_root}" in lines
+        assert f"selected.raw_dir={raw_root}" in lines
+        assert "values.sources={}" in lines
         assert "values.fallback_languages=[]" in lines
-        assert "values.generation.profiles.codex.overrides={}" in lines
+        assert "values.generation.profiles.default.genai_profile=codex-gpt62sol" in lines
+        assert "values.genai_profiles.codex-gpt62sol.model=gpt-6.2-sol" in lines
+        assert "selected.connection.model=gpt-6.2-sol" in lines
         assert "sources[0]=built-in defaults" in lines
-        assert "effective_schema_version=1.0.0" in lines
+        assert "effective_schema_version=2.0.0" in lines
     assert set(tmp_path.rglob("*")) == before
 
 
 def write_config(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data), encoding="utf-8")
+    path.write_text(json.dumps({"schema_version": "2.0.0", **data}), encoding="utf-8")
 
 
 def test_winning_sources_follow_nested_merge_and_selected_cli_profile(tmp_path, monkeypatch):
@@ -84,84 +89,104 @@ def test_winning_sources_follow_nested_merge_and_selected_cli_profile(tmp_path, 
     cwd_config = tmp_path / ".tkn/config.yaml"
     explicit = tmp_path / "explicit.yaml"
     write_config(user, {
-        "schema_version": "1.0.0", "raw_root": "user-raw", "summary_root": "user-summary",
-        "fallback_languages": ["ja", "en", "de"],
-        "generation": {"profiles": {
-            "codex": {"overrides": {"reasoning_effort": "high"}},
-            "local": {"bridge_profile": "local-notes", "overrides": {"model": "original"}},
+        "sources": {"youtube": {
+            "raw": {"dir": "user-raw"}, "summary_notes": {"dir": "user-summary"},
         }},
+        "fallback_languages": ["ja", "en", "de"],
+        "genai_profiles": {
+            "codex-gpt62sol": {"reasoning_effort": "high"},
+            "local-notes": {"provider": "ollama", "model": "original"},
+        },
+        "generation": {"profiles": {"local": {"genai_profile": "local-notes"}}},
     })
     write_config(cwd_config, {
-        "schema_version": "1.0.0", "raw_root": "cwd-raw",
-        "generation": {"summary_profile": "default-en"},
+        "sources": {"youtube": {"raw": {"dir": "cwd-raw"}}},
+        "generation": {"profiles": {"default": {"prompt_profile": "default-en"}}},
     })
     write_config(explicit, {
-        "schema_version": "1.0.0", "source_root": "explicit-source",
+        "sources": {"youtube": {"source_notes": {"dir": "explicit-source"}}},
         "fallback_languages": ["fr"],
-        "generation": {"profiles": {"local": {"overrides": {"timeout_seconds": 42}}}},
+        "genai_profiles": {"local-notes": {"timeout_seconds": 42}},
     })
     resolved = resolve_config(cwd=tmp_path, explicit_config=explicit, overrides={
-        "profile": "local", "model": "cli-model", "bridge_profile": "cli-bridge",
-        "provider_timeout_seconds": 60, "summary_profile": "default-ja",
-        "reports_root": tmp_path / "cli-reports",
+        "profile": "local", "model": "cli-model", "genai_profile": "local-notes",
+        "provider_timeout_seconds": 60, "prompt_profile": "default-ja",
     })
     origins = resolved.winning_sources
     assert origins["schema_version"] == "built-in defaults"
-    assert origins["raw_root"] == str(cwd_config)
-    assert origins["source_root"] == str(explicit)
-    assert origins["summary_root"] == str(user)
-    assert origins["reports_root"] == "CLI options"
-    assert origins["generation.active_profile"] == "CLI options"
-    assert origins["generation.summary_profile"] == "CLI options"
-    assert origins["generation.profiles.codex.bridge_profile"] == "built-in defaults"
-    assert origins["generation.profiles.codex.overrides.reasoning_effort"] == str(user)
-    for key in ("bridge_profile", "overrides.model", "overrides.timeout_seconds"):
-        assert origins[f"generation.profiles.local.{key}"] == "CLI options"
+    assert origins["sources.youtube.raw.dir"] == str(cwd_config)
+    assert origins["sources.youtube.source_notes.dir"] == str(explicit)
+    assert origins["sources.youtube.summary_notes.dir"] == str(user)
+    assert origins["state_dir"] == "built-in defaults"
+    assert origins["generation.default_profile"] == "built-in defaults"
+    assert origins["generation.profiles.default.prompt_profile"] == str(cwd_config)
+    assert origins["generation.profiles.default.genai_profile"] == "built-in defaults"
+    assert origins["generation.profiles.local.genai_profile"] == str(user)
+    assert origins["genai_profiles.codex-gpt62sol.model"] == "built-in defaults"
+    assert origins["genai_profiles.codex-gpt62sol.reasoning_effort"] == str(user)
+    assert origins["genai_profiles.local-notes.model"] == str(user)
+    assert origins["genai_profiles.local-notes.timeout_seconds"] == str(explicit)
     assert origins["fallback_languages[0]"] == str(explicit)
     assert "fallback_languages[1]" not in origins
     assert resolved.config.fallback_languages == ["fr"]
+    assert resolved.selection_sources == {
+        "source": "the only source in sources",
+        "generation_profile": "CLI options",
+        "genai_profile": "CLI options",
+        "connection.model": "CLI options",
+        "connection.timeout_seconds": "CLI options",
+        "prompt_profile": "CLI options",
+    }
+    assert resolved.config.connection.model == "cli-model"
+    assert resolved.config.connection.timeout_seconds == 60
     assert resolved.source_schema_versions == [
-        {"path": str(path), "schema_version": "1.0.0", "migrated": False}
+        {"path": str(path), "schema_version": "2.0.0", "migrated": False}
         for path in (user, cwd_config, explicit)
     ]
 
 
 @pytest.mark.parametrize("options", [[], ["--json"]])
-def test_config_list_omits_credentials_from_inactive_overrides(
-    tmp_path, monkeypatch, capsys, options,
-):
+def test_config_list_never_shows_credential_values(tmp_path, monkeypatch, capsys, options):
     monkeypatch.chdir(tmp_path)
     user = tmp_path / "user.yaml"
     monkeypatch.setattr("youtube_note_pipeline.config.global_config_path", lambda: user)
-    write_config(user, {"generation": {"profiles": {"inactive": {
-        "bridge_profile": "unused", "overrides": {
-            "api_key": "PRIVATE_KEY", "azure": {"client_secret": "PRIVATE_SECRET"},
-            "model": "safe-model",
-        },
-    }}}})
+    write_config(user, {"genai_profiles": {"inactive": {
+        "provider": "azure-openai", "model": "safe-model",
+        "azure": {"endpoint": "https://example.openai.azure.com/openai/v1",
+                  "api_key_env": "AZURE_OPENAI_API_KEY"},
+    }}})
     monkeypatch.setenv("AZURE_OPENAI_API_KEY", "PRIVATE_ENV")
     assert main(["config", "list", "--quiet", *options]) == 0
     captured = capsys.readouterr()
     assert "PRIVATE_" not in captured.out + captured.err
     assert "safe-model" in captured.out
+    # Credentials have no place in genai_profiles; the rejection does not echo them.
+    write_config(user, {"genai_profiles": {"inactive": {
+        "provider": "codex", "api_key": "PRIVATE_KEY", "cli": {"token": "PRIVATE_TOKEN"},
+    }}})
+    assert main(["config", "list", "--quiet", *options]) == 1
+    captured = capsys.readouterr()
+    assert "PRIVATE_" not in captured.out + captured.err
+    assert "api_key" in captured.err
 
 
-def test_missing_source_schema_version_is_reported_as_null(tmp_path, monkeypatch, capsys):
+def test_each_source_schema_version_is_reported(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     user = tmp_path / "user.yaml"
     monkeypatch.setattr("youtube_note_pipeline.config.global_config_path", lambda: user)
-    write_config(user, {"fallback_languages": []})
+    user.write_text('schema_version: "2.0.3"\nfallback_languages: []\n', encoding="utf-8")
     assert main(["config", "list", "--quiet"]) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert "source_schema_versions[0].schema_version=null" in lines
+    assert "source_schema_versions[0].schema_version=2.0.3" in lines
     assert "source_schema_versions[0].migrated=false" in lines
+    assert "effective_schema_version=2.0.0" in lines
 
 
-@pytest.mark.parametrize("version", [None, "99.0.0"])
+@pytest.mark.parametrize("version", [None, "99.0.0", "1.0.0"])
 def test_invalid_source_schema_cannot_be_hidden_by_later_layer(tmp_path, monkeypatch, version):
     user = tmp_path / "user.yaml"
     monkeypatch.setattr("youtube_note_pipeline.config.global_config_path", lambda: user)
-    write_config(user, {"schema_version": version})
-    write_config(tmp_path / ".tkn/config.yaml", {"schema_version": "1.0.0"})
+    user.write_text(json.dumps({"schema_version": version}), encoding="utf-8")
+    write_config(tmp_path / ".tkn/config.yaml", {})
     with pytest.raises(ValueError, match="schema_version"):
         resolve_config(cwd=tmp_path)

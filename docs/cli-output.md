@@ -37,7 +37,7 @@ counts. Human and JSON formats expose the same selected detail level.
 | processing `--dry-run` | `dry_run`, `status`, `path`, `details` | one planned stage in `counts`, or `counts.require_force=1` for a protected collision |
 | `list` | `schema_version`, `count`, `items[]`, `warnings[]` | `counts.videos`, `counts.warnings`; all videos are listed |
 | `validate`, `status` | `kind`, `valid`, `errors[]`; `currency` for summary status | input `path`, `counts.checked`, `counts.invalid`; error strings remain in `errors[]` |
-| `config list` | `sources[]`, `values`, `generationResolved`, `winning_sources`, `source_schema_versions[]`, `effective_schema_version` | `status=success`, `counts.sources` (includes built-in defaults) |
+| `config list` | `sources[]`, `values`, `selected`, `selected_from`, `prompt_profile_details`, `generationResolved`, `winning_sources`, `source_schema_versions[]`, `effective_schema_version`; `selection_error` instead of the selected fields when no source can be selected | `status=success`, `counts.sources` (includes built-in defaults) |
 | `config init` | `status`, `path` | `counts` by init status (`created`, `unchanged`, `planned`) |
 | `migrate-notes --dry-run` | plan roots, schema, scope, `counts`, `items[]`, `warnings[]` | `status`, `counts.total`, `counts.warnings`; optional `omitted_items` and `details_hint` |
 | `migrate-notes` | apply result (`status`, `updated`, `counts`, optional `files`, `backup_root`, `report_root`) | `attention[]` retains blocked paths/reasons; `warnings[]` retains planning warnings |

@@ -96,8 +96,9 @@ def test_config_list_reports_prompt_provenance(
 
     assert main(["config", "list", "--json", "--quiet"]) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["values"]["generation"]["summary_profile"] == "default-ja"
-    profile = payload["values"]["summary_profile_details"]
+    assert payload["values"]["generation"]["profiles"]["default"]["prompt_profile"] == "default-ja"
+    assert payload["selected"]["prompt_profile"] == "default-ja"
+    profile = payload["prompt_profile_details"]
     assert profile["name"] == "default-ja"
     assert profile["source"].endswith("summary_profiles/default-ja")
     assert len(profile["sha256"]) == 64
@@ -117,16 +118,19 @@ def test_config_list_reports_prompt_provenance(
     assert profile["template"]["note_schema_version"] == "5.0"
 
 
-def test_config_list_uses_summary_profile_cli_override(tmp_path: Path, monkeypatch, capsys) -> None:
+def test_config_list_uses_prompt_profile_cli_override(tmp_path: Path, monkeypatch, capsys) -> None:
     monkeypatch.setattr(
         "youtube_note_pipeline.config.global_config_path",
         lambda: tmp_path / "missing-global.yaml",
     )
 
-    assert main(["config", "list", "--json", "--summary-profile", "default-en", "--quiet"]) == 0
+    assert main(["config", "list", "--json", "--prompt-profile", "default-en", "--quiet"]) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["values"]["generation"]["summary_profile"] == "default-en"
-    assert payload["values"]["summary_profile_details"]["name"] == "default-en"
+    # Only this run changes; the stored profile keeps its own prompt profile.
+    assert payload["values"]["generation"]["profiles"]["default"]["prompt_profile"] == "default-ja"
+    assert payload["selected"]["prompt_profile"] == "default-en"
+    assert payload["selected_from"]["prompt_profile"] == "CLI options"
+    assert payload["prompt_profile_details"]["name"] == "default-en"
 
 
 def test_config_init_is_idempotent_and_refuses_edited_file(
@@ -141,13 +145,16 @@ def test_config_init_is_idempotent_and_refuses_edited_file(
     assert main(["config", "init", "--json", "--quiet"]) == 0
     created = json.loads(capsys.readouterr().out)
     assert created["status"] == "created" and created["path"] == str(target)
-    assert "bridge_profile: codex-default" in target.read_text(encoding="utf-8")
-    assert "summary_profile: default-ja" in target.read_text(encoding="utf-8")
+    assert "genai_profile: codex-gpt62sol" in target.read_text(encoding="utf-8")
+    assert "prompt_profile: default-ja" in target.read_text(encoding="utf-8")
 
     assert main(["config", "list", "--json", "--quiet"]) == 0
     shown = json.loads(capsys.readouterr().out)
-    assert shown["values"]["generation"]["profiles"]["codex"]["bridge_profile"] == "codex-default"
+    profiles = shown["values"]["generation"]["profiles"]
+    assert profiles["default"]["genai_profile"] == "codex-gpt62sol"
+    assert shown["values"]["genai_profiles"]["codex-gpt62sol"]["model"] == "gpt-6.2-sol"
     assert shown["values"]["fallback_languages"] == []
+    assert shown["selected"]["source"] == "youtube"
 
     assert main(["config", "init", "--json", "--quiet"]) == 0
     unchanged = json.loads(capsys.readouterr().out)

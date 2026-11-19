@@ -1,33 +1,79 @@
-schema_version: "1.0.0"
+schema_version: "2.0.0"
 
+# Relative paths are relative to this configuration file; ~ is the home folder.
 # Windows paths use single quotes, e.g. 'C:\path\to\notes'.
-# Application-owned storage. Changing roots does not move existing files.
-raw_root: ~/.tkn/youtube_note_pipeline/data/raw
-source_root: ~/.tkn/youtube_note_pipeline/data/source
-summary_root: ~/.tkn/youtube_note_pipeline/data/summary
-reports_root: ~/.tkn/youtube_note_pipeline/state/reports
+# Changing a folder does not move existing files.
+
+# Commands use --source <name>. Omitted: default_source, or the only source below.
+default_source: null
+sources:
+  youtube:
+    raw:
+      dir: ~/.tkn/youtube_note_pipeline/data/raw  # Captured metadata and captions.
+    source_notes:
+      dir: ~/.tkn/youtube_note_pipeline/data/source  # Transcript notes.
+    summary_notes:
+      dir: ~/.tkn/youtube_note_pipeline/data/summary  # Summary notes.
+    generation:
+      profile: null  # null: generation.default_profile.
+#  english:
+#    raw:
+#      dir: ~/.tkn/youtube_note_pipeline/data/raw
+#    source_notes:
+#      dir: 'C:\path\to\notes\YouTube\transcripts'
+#    summary_notes:
+#      dir: 'C:\path\to\notes\YouTube\summaries-en'
+#    generation:
+#      profile: english
 
 # Caption acquisition is independent of the AI used for summary generation.
 # Try these languages when captions in the original language are unavailable.
 fallback_languages: []
 
+state_dir: null  # null: ~/.tkn/youtube_note_pipeline/state. Run reports go to reports/ below it.
+
+# Generative AI connection settings live in this file. No GenAI Bridge config is read.
+# CLI providers use their existing login; tokens/passwords do not belong here.
+genai_profiles:
+  codex-gpt62sol:
+    provider: codex
+    model: gpt-6.2-sol
+    reasoning_effort: null  # null: the Codex CLI default; e.g. high.
+    timeout_seconds: 1800
+  codex-default:
+    provider: codex
+    model: null  # null: use the provider CLI's default model.
+  claude-default:
+    provider: claude-code
+    model: null  # Reuses the existing Claude Code login for this OS user.
+  copilot-default:
+    provider: github-copilot
+    model: null
+  antigravity-default:
+    provider: antigravity
+    model: null
+#  local-notes:
+#    provider: ollama
+#    model: your-local-model
+#    local_only: true
+#    timeout_seconds: 1800
+#    ollama:
+#      base_url: http://127.0.0.1:11434
+#  azure-notes:
+#    provider: azure-openai
+#    model: your-deployment-name
+#    azure:
+#      endpoint: https://your-resource.openai.azure.com/openai/v1
+#      auth: api_key
+#      api_key_env: AZURE_OPENAI_API_KEY
+
 generation:
-  # Built-in summary resources: default-ja (Japanese) or default-en (English).
-  summary_profile: default-ja
-
-  # Connection/model/authentication are managed in ~/.tkn/genai_bridge/config.yaml.
-  # Choose a local application profile with --profile <name>.
-  active_profile: codex
+  # Choose another with --profile <name>, or per source with sources.<name>.generation.profile.
+  default_profile: default
   profiles:
-    codex:
-      bridge_profile: codex-default
-
-    # Define local-notes in Bridge before selecting this application profile.
-    # local:
-    #   bridge_profile: local-notes
-
-    # Optional application-specific overrides; shared settings remain unchanged.
-    # codex-long:
-    #   bridge_profile: codex-default
-    #   overrides:
-    #     timeout_seconds: 1800
+    default:
+      genai_profile: codex-gpt62sol  # Selects a profile from genai_profiles above.
+      prompt_profile: default-ja  # Built-in summary resources: default-ja or default-en.
+#    english:
+#      genai_profile: codex-gpt62sol
+#      prompt_profile: default-en

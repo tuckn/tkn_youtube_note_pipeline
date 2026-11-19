@@ -3,7 +3,7 @@
 `tkn-youtube-note` に YouTube 動画の URL を1つ渡すと、字幕を取得して保存し、生成AIで要約した Markdown ノートを作ります。
 
 - **何が得られるか**：論点別に整理された要約ノートと、字幕全文を読みやすく整えた文字起こしノート。要点には動画の該当時刻へのリンクが付くので、元の発言をすぐ確認できます。
-- **何を使うか**：字幕の取得に [yt-dlp](https://github.com/yt-dlp/yt-dlp)、要約に生成AI（既定は Codex CLI。Claude Code・GitHub Copilot・Ollama・Azure OpenAI なども選択可）。
+- **何を使うか**：字幕の取得に [yt-dlp](https://github.com/yt-dlp/yt-dlp)、要約に生成AI（既定は Codex CLI の GPT-6.2 Sol。Claude Code・GitHub Copilot・Ollama・Azure OpenAI なども選択可）。
 - **言語**：要約は既定で日本語。設定またはオプションで英語にも切り替えられます。
 
 > [!NOTE]
@@ -97,7 +97,7 @@ tkn-youtube-note ingest "https://www.youtube.com/watch?v=<video-id>"
 ```
 
 最後に表示される一覧の `path` が要約ノートの場所です。
-既定の保存先は `~/.tkn/youtube_note_pipeline/data/` 以下です（`~` はユーザーのホームフォルダ）。
+`config init` で作った設定では、保存先は `~/.tkn/youtube_note_pipeline/data/` 以下です（`~` はユーザーのホームフォルダ）。
 
 > [!IMPORTANT]
 > 手順4では、動画タイトル・URL・**字幕全文**が生成AIの接続先へ送信されます。利用するサービスの料金や利用枠を消費する場合があります。
@@ -131,54 +131,56 @@ tkn-youtube-note config init
 
 ### 生成AIの接続先を設定する
 
-この CLI は、生成AIへの接続を共通ライブラリ [tkn_genai_bridge](https://github.com/tuckn/tkn_genai_bridge)（以下 **Bridge**）に任せています。
-そのため設定は2層に分かれます。
+生成AIへの接続は、共通ライブラリ [tkn_genai_bridge](https://github.com/tuckn/tkn_genai_bridge)（以下 **Bridge**）を通して行います。
+Bridge はこの CLI の依存として一緒にインストールされます。Bridge を別にインストールしたり、Bridge の設定ファイル（`~/.tkn/genai_bridge/config.yaml`）を作ったりする必要はありません。
+接続先とモデルは、この CLI の設定ファイルだけで決まります。Bridge の設定ファイルがあっても読みません。
 
-| 設定ファイル                                    | 管理するもの                                         | 例                               |
-| ----------------------------------------------- | ---------------------------------------------------- | -------------------------------- |
-| Bridge の設定 `~/.tkn/genai_bridge/config.yaml` | 接続先・モデル・認証・タイムアウト（他ツールと共有） | `codex-default`、`claude-default` |
-| この CLI の設定 `~/.tkn/youtube_note_pipeline/config.yaml` | どの Bridge プロファイルを使うか                     | `bridge_profile: codex-default`  |
+**既定は Codex CLI の GPT-6.2 Sol です。** 認証済みの Codex CLI があれば、設定を変えずに使えます。
 
-**Codex CLI を既定のまま使うなら、Bridge の設定ファイルは不要です。** ファイルがない場合、Bridge は組み込みの `codex-default`（Codex CLI・CLI 側の既定モデル）を使います。
+接続は、設定ファイルの次の2つの節で決めます。
 
-別の接続先を使う場合は、まず Bridge の設定ファイルに接続プロファイルを定義します（書き方は [Bridge の設定仕様](https://github.com/tuckn/tkn_genai_bridge/blob/9cf534e47159901c3bb05bb802695fad746cc338/docs/reference/configuration.md) を参照）。
+| 節                    | 決めるもの                                                         | 例                                 |
+| --------------------- | ------------------------------------------------------------------ | ---------------------------------- |
+| `genai_profiles`      | 接続先（provider）・モデル・推論の強さ・待機上限                   | `codex-gpt62sol`、`claude-default` |
+| `generation.profiles` | どの接続先と、どの要約プロファイル（言語・構成）を組み合わせるか   | `default`                          |
 
-```yaml
-# ~/.tkn/genai_bridge/config.yaml（一部）
-profiles:
-  codex-default:
-    provider: codex
-    model: null
-  claude-default:
-    provider: claude
-    # ...
-```
-
-次に、この CLI の設定で、その Bridge プロファイルを参照します。
+別の接続先を既定にする例（Claude Code）です。
 
 ```yaml
 # ~/.tkn/youtube_note_pipeline/config.yaml（一部）
+genai_profiles:
+  claude-default:
+    provider: claude-code
+    model: null                     # null は CLI 側の既定モデル
 generation:
-  active_profile: claude          # 既定で使うプロファイル（下の profiles のキー）
+  default_profile: claude           # 既定で使う生成プロファイル（下の profiles のキー）
   profiles:
-    codex:                        # この CLI 内での呼び名（任意の名前）
-      bridge_profile: codex-default
-    claude:
-      bridge_profile: claude-default
+    default:
+      genai_profile: codex-gpt62sol
+      prompt_profile: default-ja
+    claude:                         # この CLI 内での呼び名（任意の名前）
+      genai_profile: claude-default # genai_profiles のキー
+      prompt_profile: default-ja
 ```
 
-- `generation.profiles` のキー（`codex`、`claude`）は、この CLI の中だけで使う名前です。
-- `active_profile` は既定で使うプロファイルです。1回だけ変えるときは `--profile codex` のように指定します。
-- `generation.summary_profile`（要約の言語とプロンプトの選択）は、接続先の設定とは無関係です。[要約の言語と構成](#要約の言語と構成)を参照してください。
+- `genai_profiles` の各項目は、Bridge の接続プロファイルと同じ書き方です（[Bridge の設定仕様の共通項目](https://github.com/tuckn/tkn_genai_bridge/blob/27ac8e48c8038ee86e029f5b845cd41f6da121af/docs/reference/configuration.md#共通項目)）。トークンやパスワードは書けません。CLI の接続先は、その CLI の既存のログインを使います。
+- `generation.profiles` のキー（`default`、`claude`）は、この CLI の中だけで使う名前です。1回だけ変えるときは `--profile claude` のように指定します。
+- 要約プロファイル（`prompt_profile`）は、接続先とは関係なく要約の言語と構成を決めます。[要約の言語と構成](#要約の言語と構成)を参照してください。
 
 ### 保存先を変える（任意）
 
-既定では `~/.tkn/youtube_note_pipeline/data/` 以下に保存します。
-たとえば要約ノートだけを Obsidian Vault などに置きたい場合は、設定ファイルの該当項目を書き換えます（他の項目はそのまま残します）。
+保存先は `sources` の節に、名前を付けてまとめます。`config init` で作った設定には、`youtube` という source があります。
+たとえば要約ノートだけを Obsidian Vault などに置きたい場合は、`summary_notes.dir` を書き換えます（他の項目はそのまま残します）。
 
 ```yaml
-summary_root: 'C:\path\to\vault\YouTube'
+sources:
+  youtube:
+    summary_notes:
+      dir: 'C:\path\to\vault\YouTube'
 ```
+
+- 相対パスは、その設定ファイルのフォルダを基準にします。
+- 保存先の組を複数持つときは、source を足して `--source <名前>` で選びます。省略時は `default_source`、それもなければ唯一の source を使います。
 
 ### 設定を確認する
 
@@ -193,11 +195,13 @@ Windows のパスは引用符や二重の backslash を付けず、そのまま�
 boolean は `true` / `false`、未設定値は `null` と表示します。改行などの制御文字は escape します。
 
 ```text
-values.generation.summary_profile=default-ja
-values.generation.active_profile=codex
-values.fallback_languages=[]
-winning_sources.generation.active_profile=built-in defaults
-effective_schema_version=1.0.0
+values.sources.youtube.summary_notes.dir=C:\path\to\vault\YouTube
+values.generation.default_profile=default
+values.genai_profiles.codex-gpt62sol.model=gpt-6.2-sol
+selected.source=youtube
+selected.genai_profile=codex-gpt62sol
+winning_sources.generation.default_profile=built-in defaults
+effective_schema_version=2.0.0
 ```
 
 自動処理で JSON が必要な場合は、次のように指定します。
@@ -208,18 +212,21 @@ tkn-youtube-note config list --json
 
 主な見どころは次のとおりです。どちらの形式でも secret は表示せず、ログは標準エラーへ出します。
 
-| キー                 | 確認すること                                                                 |
-| -------------------- | ---------------------------------------------------------------------------- |
-| `values`             | `raw_root`・`source_root`・`summary_root`・`reports_root` が意図した保存先か |
-| `sources`            | どの設定ファイルが読み込まれたか                                             |
-| `winning_sources`    | 設定の各項目が、どのファイル・CLI オプション・既定値から決まったか             |
-| `source_schema_versions` | 読み込んだファイルの `schema_version` と `migrated`（移行の有無）         |
-| `effective_schema_version` | 内部で使う設定スキーマの版                                           |
-| `generationResolved` | 最終的に使われる接続先・モデル・待機上限                                     |
+| キー                       | 確認すること                                                                                |
+| -------------------------- | ------------------------------------------------------------------------------------------- |
+| `values`                   | 読み込んで統合した設定（すべての source・`genai_profiles`・`generation`）                   |
+| `selected`                 | このコマンドが使う source と保存先（`raw_dir` など）、生成プロファイル、接続先               |
+| `selected_from`            | `selected` の各値が、どの設定ファイル・CLI オプション・既定値から決まったか                  |
+| `sources`                  | どの設定ファイルが読み込まれたか                                                            |
+| `winning_sources`          | `values` の各項目が、どのファイル・既定値から決まったか                                     |
+| `source_schema_versions`   | 読み込んだファイルの `schema_version` と `migrated`（移行の有無）                           |
+| `effective_schema_version` | 内部で使う設定スキーマの版                                                                  |
+| `generationResolved`       | 最終的に使われる接続先・モデル・待機上限                                                    |
+| `selection_error`          | source が複数あって選べないときなど、`selected` を決められなかった理由                       |
 
 作業フォルダの `./.tkn/config.yaml` も読み込まれるため、想定外の値が出たら[設定の優先順位](#設定の優先順位)を確認してください。
 現在は設定の migration を行わないため `migrated` は `false` です。
-従来どおり `schema_version` を省略した設定も読み込み、その source の版は `null` と表示します。
+`schema_version` のない設定ファイルは読み込まず、エラーにします。
 
 ## 基本的な使い方
 
@@ -275,12 +282,12 @@ tkn-youtube-note validate "<summary-note>"
 ### 英語で要約する
 
 ```shell
-tkn-youtube-note ingest "<video-url>" --summary-profile default-en
+tkn-youtube-note ingest "<video-url>" --prompt-profile default-en
 ```
 
 変わるのは要約の言語と構成だけで、取得する字幕の言語は変わりません。
 日本語版と英語版は別ノートとして保存されるため、同じ動画で両方を持てます。
-常に英語にしたい場合は、設定ファイルの `generation.summary_profile` を `default-en` にします。
+常に英語にしたい場合は、設定ファイルで使う生成プロファイルの `prompt_profile` を `default-en` にします（例：`generation.profiles.default.prompt_profile`）。
 
 ### 取得済みの動画を一覧表示する
 
@@ -348,10 +355,11 @@ tkn-youtube-note build-summary "<source-note>" --force             # 生成AIを
 | `--full-output` | 移行の変更なし・対象外を含む全明細を表示（形式とは独立） |
 | `--dry-run`                                                           | 書き込み・通信・生成AI呼び出しをせず、計画だけを表示         |
 | `--config <file>`                                                     | 追加で読み込む設定ファイル                                   |
-| `--raw-root` / `--source-root` / `--summary-root` / `--reports-root`  | 保存先をその実行だけ変更                                     |
-| `--summary-profile default-ja\|default-en`                            | 要約の言語・構成をその実行だけ変更                           |
+| `--source <name>`                                                     | 使う source（保存先の組）をその実行だけ変更                   |
+| `--state-dir <folder>`                                                | 実行レポートの保存先（`<folder>/reports`）をその実行だけ変更 |
+| `--prompt-profile default-ja\|default-en`                             | 要約の言語・構成をその実行だけ変更                           |
 | `--profile <name>`                                                    | 使う生成プロファイルをその実行だけ変更                       |
-| `--bridge-profile <name>` / `--model <name>` / `--provider-timeout-seconds <秒>` | 接続設定の一部をその実行だけ上書き                           |
+| `--genai-profile <name>` / `--model <name>` / `--provider-timeout-seconds <秒>` | 接続先、またはモデル・待機上限をその実行だけ変更 |
 | `-q` / `--quiet`、`-v` / `--verbose`                                  | 進捗表示を省略 / 詳細な診断情報を表示（同時指定不可）        |
 
 ### dry-run の範囲
@@ -432,47 +440,79 @@ if ($code -ne 0) { throw "Validation failed (exit $code)" }
 4. `--config` で指定したファイル
 5. 個別の CLI オプション
 
-- 設定ファイルには変更したい項目だけを書けば十分です。`generation.profiles` と `overrides` は項目単位で統合され、リストは全体が置き換わります。
-- 相対パスの保存先は、設定ファイルの場所ではなく**コマンドを実行したフォルダ**を基準に解決されます。
-- 存在しない設定ファイルは、`--config` で指定したものも含めてエラーにならず読み飛ばされます。指定したファイルが読まれたかは `config list --config "<file>"` の `sources` で確認してください。
-- Bridge は作業フォルダの `./.tkn/config.yaml` を読まないため、この CLI の設定と Bridge の設定が混ざることはありません。
+- 設定ファイルには変更したい項目だけを書けば十分です。`sources`・`genai_profiles`・`generation.profiles` は名前ごと・項目ごとに統合され、リストは全体が置き換わります。
+- 各ファイルは、統合する前にそれぞれ検証します。`schema_version` がない、知らないキーがある、YAML のキーが重複している、といったファイルはエラーにします（YAML のマージキー `<<` は使えます）。
+- `genai_profiles` の一部の項目（例：別のファイルで定義した Ollama のプロファイルの `ollama.context_tokens`）だけを書き換えるファイルも読めます。provider と固有の設定の組み合わせは、統合した後に検証します。
+- 設定ファイルの相対パスは、**その設定ファイルのフォルダ**を基準に解決します。CLI オプションの相対パスは、コマンドを実行したフォルダが基準です。
+- 自動で探す2つのファイルは、なければ読み飛ばします。`--config` で指定したファイルがないときはエラーにします。
+- Bridge の設定ファイル（共有設定・作業フォルダの設定）は読みません。
 
 ### 設定項目
 
-[config.example.yaml](src/youtube_note_pipeline/resources/config.example.yaml) の内容です。
+[config.example.yaml](src/youtube_note_pipeline/resources/config.example.yaml) の内容（コメントの一部を省略）です。
 
 ```yaml
-schema_version: "1.0.0"
-raw_root: ~/.tkn/youtube_note_pipeline/data/raw
-source_root: ~/.tkn/youtube_note_pipeline/data/source
-summary_root: ~/.tkn/youtube_note_pipeline/data/summary
-reports_root: ~/.tkn/youtube_note_pipeline/state/reports
+schema_version: "2.0.0"
+
+default_source: null
+sources:
+  youtube:
+    raw:
+      dir: ~/.tkn/youtube_note_pipeline/data/raw
+    source_notes:
+      dir: ~/.tkn/youtube_note_pipeline/data/source
+    summary_notes:
+      dir: ~/.tkn/youtube_note_pipeline/data/summary
+    generation:
+      profile: null
+
 fallback_languages: []
+state_dir: null
+
+genai_profiles:
+  codex-gpt62sol:
+    provider: codex
+    model: gpt-6.2-sol
+    reasoning_effort: null
+    timeout_seconds: 1800
+  codex-default:
+    provider: codex
+    model: null
+  # claude-default・copilot-default・antigravity-default も同じ形
 
 generation:
-  summary_profile: default-ja
-  active_profile: codex
+  default_profile: default
   profiles:
-    codex:
-      bridge_profile: codex-default
+    default:
+      genai_profile: codex-gpt62sol
+      prompt_profile: default-ja
 ```
 
-| 項目                 | 内容                                                                                                 |
-| -------------------- | ---------------------------------------------------------------------------------------------------- |
-| `schema_version`     | この設定ファイルの形式の版（Bridge の設定やノートの `schemaVersion` とは無関係）                     |
-| `raw_root`           | 取得データの保存先。`list` の検索範囲でもある                                                        |
-| `source_root`        | 文字起こしノートの保存先。既存ノートの検索範囲でもある                                               |
-| `summary_root`       | 要約ノートの保存先。既存ノートの検索範囲でもある                                                     |
-| `reports_root`       | 実行レポートと、保守コマンドのバックアップの保存先                                                   |
-| `fallback_languages` | 動画の原語の字幕が使えないときに試す言語（順序どおり）。`[]` は代替なし、`[en]` なら英語を許可       |
-| `generation.*`       | 要約の言語・構成と生成AIの選択（次節以降）                                                           |
+| 項目                                    | 内容                                                                                                 |
+| --------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `schema_version`                        | この設定ファイルの形式の版（`"2.0.0"`。2.0.x を読みます。ノートの `schemaVersion` とは無関係）        |
+| `default_source`                        | `--source` を省略したときに使う source。`null` なら、source が1つのときはそれを使います               |
+| `sources.<name>.raw.dir`                | 取得データの保存先。`list` の検索範囲でもある                                                        |
+| `sources.<name>.source_notes.dir`       | 文字起こしノートの保存先。既存ノートの検索範囲でもある                                               |
+| `sources.<name>.summary_notes.dir`      | 要約ノートの保存先。既存ノートの検索範囲でもある                                                     |
+| `sources.<name>.generation.profile`     | この source で使う生成プロファイル。`null` なら `generation.default_profile`                          |
+| `fallback_languages`                    | 動画の原語の字幕が使えないときに試す言語（順序どおり）。`[]` は代替なし、`[en]` なら英語を許可       |
+| `state_dir`                             | 実行レポートと保守コマンドのバックアップを置くフォルダ。レポートはその下の `reports/` に保存します。`null` は `~/.tkn/youtube_note_pipeline/state` |
+| `genai_profiles.<name>`                 | 生成AIの接続先（次節）                                                                               |
+| `generation.default_profile`            | 既定で使う生成プロファイル                                                                           |
+| `generation.profiles.<name>.genai_profile`  | この生成プロファイルが使う `genai_profiles` の名前                                               |
+| `generation.profiles.<name>.prompt_profile` | 要約プロファイル（`default-ja` または `default-en`）                                             |
+
+- source の名前と生成プロファイルの名前には、英小文字・数字・`.`・`_`・`-` を使います。
+- source が1つもないときは、`default` という source として、`~/.tkn/youtube_note_pipeline/data/` の `raw`・`source`・`summary` を使います。source の中で書かなかったフォルダも、同じ既定のフォルダになります。
+- source が複数あり、`default_source` もないときは、`--source` を付けないとエラーになります（`config list` は設定を表示し、`selection_error` に理由を示します）。
 
 > [!WARNING]
 > 保存先を変更しても既存ファイルは移動しません。移動しないと古い保存先のノートが検索対象から外れ、重複作成の原因になります。
 
 ### 要約の言語と構成
 
-`generation.summary_profile` で、同梱の**要約プロファイル**を選びます。要約プロファイルとは、生成指示（`prompt.md`）・AI の応答形式（`output.schema.json`）・保存する Markdown の形（`template.md`）の3点セットです。
+生成プロファイルの `prompt_profile` で、同梱の**要約プロファイル**を選びます。要約プロファイルとは、生成指示（`prompt.md`）・AI の応答形式（`output.schema.json`）・保存する Markdown の形（`template.md`）の3点セットです。
 
 | 値           | 内容             |
 | ------------ | ---------------- |
@@ -483,59 +523,65 @@ generation:
 
 任意のプロンプトを設定ファイルから指定する機能はありません。プロファイルの追加方法は[要約プロファイルを変更する](#要約プロファイルを変更する)を参照してください。
 
-### 生成プロファイルと接続設定の上書き
+### 生成プロファイルと接続先
 
 混同しやすい「プロファイル」が3種類あります。役割と、1回だけ変えるオプションの対応は次のとおりです。
 
-| 種類                                   | 設定する場所                                | 選ぶもの                   | 1回だけ変えるオプション                          |
-| -------------------------------------- | ------------------------------------------- | -------------------------- | ------------------------------------------------ |
-| 要約プロファイル                       | `generation.summary_profile`                | 要約の言語・構成           | `--summary-profile`                              |
-| 生成プロファイル（この CLI 内の名前）  | `generation.active_profile`                 | 下記の Bridge 参照と上書き | `--profile`                                      |
-| Bridge プロファイル                    | `generation.profiles.<name>.bridge_profile` | 接続先・モデル・認証       | `--bridge-profile`                               |
-| （接続設定の部分上書き）               | `generation.profiles.<name>.overrides`      | モデル・待機上限など       | `--model`、`--provider-timeout-seconds`          |
+| 種類                                  | 設定する場所                                | 選ぶもの                         | 1回だけ変えるオプション                 |
+| ------------------------------------- | ------------------------------------------- | -------------------------------- | --------------------------------------- |
+| 生成プロファイル（この CLI 内の名前） | `generation.profiles.<name>`                | 下の2つの組み合わせ              | `--profile`                             |
+| 要約プロファイル                      | `generation.profiles.<name>.prompt_profile` | 要約の言語・構成                 | `--prompt-profile`                      |
+| 接続先（GenAI プロファイル）          | `genai_profiles.<name>`                     | provider・モデル・推論・待機上限 | `--genai-profile`                       |
+| （接続先の部分上書き）                | ―                                           | モデル・待機上限                 | `--model`、`--provider-timeout-seconds` |
 
-接続設定の値は「Bridge プロファイル → この CLI の `overrides` → CLI オプション」の順に上書きされます。
-Bridge 側の設定を変えずに、この CLI でだけ待機上限を延ばす例です。
+生成プロファイルは「`--profile` → source の `generation.profile` → `generation.default_profile`」の順に決まります。
+接続先の値は「`genai_profiles` の値 → CLI オプション」の順に上書きされます。CLI オプションはその実行だけを変え、設定ファイルの値は変えません。
+
+`genai_profiles` で使う主な項目です。項目と値は Bridge の規則で検証されます（[Bridge の設定仕様](https://github.com/tuckn/tkn_genai_bridge/blob/27ac8e48c8038ee86e029f5b845cd41f6da121af/docs/reference/configuration.md)）。
+
+| 項目               | 内容                                                                                          |
+| ------------------ | --------------------------------------------------------------------------------------------- |
+| `provider`         | `codex`・`claude-code`・`github-copilot`・`antigravity`・`ollama`・`azure-openai`             |
+| `model`            | モデル名。`null` は CLI 側の既定モデル（API の接続先では必須）                                |
+| `reasoning_effort` | 推論の強さ（例：`high`）。`null` は接続先の既定。使える値は接続先ごとに異なります             |
+| `timeout_seconds`  | 1回の生成の待機上限（秒）。0 より大きく 86400 以下。既定の `codex-gpt62sol` は 1800            |
+| `cli.executable`   | CLI の実行ファイル。パスで書いた場合は設定ファイルのフォルダを基準にします                    |
+
+最終的な接続条件は `config list` の `generationResolved` で確認できます。
+
+#### 例：推論を強めた GPT-6.2 Sol を使う
 
 ```yaml
+genai_profiles:
+  codex-high:
+    provider: codex
+    model: gpt-6.2-sol
+    reasoning_effort: high
+    timeout_seconds: 1800
 generation:
   profiles:
-    codex:
-      bridge_profile: codex-default
-      overrides:
-        timeout_seconds: 1800   # 0 より大きく 86400 以下
+    default:
+      genai_profile: codex-high
 ```
-
-- `overrides` の項目と値は Bridge の規則で検証されます。Bridge の値をそのまま使う項目は書かないでください。
-- `overrides.model: null` は「モデル指定を解除して CLI 接続先の既定モデルを使う」という明示的な上書きです。
-- 最終的な接続条件は `config list` の `generationResolved` で確認できます。
 
 #### 例：ローカル LLM（Ollama）を使う
 
-Bridge の設定に Ollama のプロファイルを追加します（既存の `profiles` に追記し、モデル名は導入済みのものに置き換えます）。
+接続先を追加し、それを使う生成プロファイルを作ります（モデル名は導入済みのものに置き換えます）。
 
 ```yaml
-# ~/.tkn/genai_bridge/config.yaml
-profiles:
+# ~/.tkn/youtube_note_pipeline/config.yaml
+genai_profiles:
   local-notes:
     provider: ollama
     model: <installed-local-model>
     local_only: true
     ollama:
       base_url: http://127.0.0.1:11434
-```
-
-この CLI の設定から参照します。
-
-```yaml
-# ~/.tkn/youtube_note_pipeline/config.yaml
 generation:
-  active_profile: local
   profiles:
-    codex:
-      bridge_profile: codex-default
     local:
-      bridge_profile: local-notes
+      genai_profile: local-notes
+      prompt_profile: default-ja
 ```
 
 ```shell
@@ -566,8 +612,8 @@ YouTube から取り直す必要がなければ、残りの段階だけを個別
 | `HTTP Error 429: Too Many Requests`      | YouTube が取得を制限しています。ブラウザで再生できても字幕取得だけ失敗することがあります。連続実行をやめ、時間を置いて再試行してください。`--force` では解消しません。                 |
 | `source collision` / `summary collision` | 既存ノートと入力・形式が一致しません。`validate` と `--dry-run` で確認し、置き換えてよい場合だけ `--force` を使います。                                                                 |
 | 同じ識別情報のノートが複数ある           | 保存先に重複があります。表示された候補を確認して整理してください（CLI は自動で1件を選びません）。                                                                                       |
-| 生成AIの起動・生成に失敗する             | `active_profile`・`bridge_profile` と、Bridge 側の実行ファイル・認証・モデルを確認します。詳細はレポートの `provider_error.code` と `provider_error.generation_record` にあります。       |
-| 生成がタイムアウトする                   | `timeout_seconds`（Bridge 側または `overrides`）を延ばします。レポートで `submission_unknown` が `true` の場合、接続先で処理・課金が完了したか不明なため、確認してから再実行してください。 |
+| 生成AIの起動・生成に失敗する             | `config list` の `selected` と `generationResolved` で、使われる生成プロファイル・接続先を確かめ、接続先の実行ファイル・認証・モデルを確認します。詳細はレポートの `provider_error.code` と `provider_error.generation_record` にあります。 |
+| 生成がタイムアウトする                   | 使う `genai_profiles` の `timeout_seconds` を延ばすか、`--provider-timeout-seconds` を指定します。レポートで `submission_unknown` が `true` の場合、接続先で処理・課金が完了したか不明なため、確認してから再実行してください。 |
 
 ### サムネイル画像について
 
@@ -605,7 +651,7 @@ YouTube の Web 字幕取得について、「何本まで取得できるか」�
 
 ### 保存構造
 
-パスは既定値です。設定を変えた場合は対応する `*_root` が基準になります。
+パスは既定値です。設定を変えた場合は、選んだ source の `raw.dir`・`source_notes.dir`・`summary_notes.dir` と `state_dir` が基準になります。
 
 | 保存場所                                      | 内容                           | 消した場合の影響                                                                   |
 | --------------------------------------------- | ------------------------------ | ---------------------------------------------------------------------------------- |
@@ -622,7 +668,7 @@ YouTube の Web 字幕取得について、「何本まで取得できるか」�
 取得のたびに新しいフォルダを作り、過去の取得データは上書きしません。`<captured-at>` は UTC の取得日時です。
 
 ```text
-<raw_root>/<video-id>/<captured-at>/
+<raw.dir>/<video-id>/<captured-at>/
 ├── metadata.info.json          # 動画情報（yt-dlp 形式）
 ├── captions.<language>.json3   # 字幕
 └── manifest.json               # 形式の版、ハッシュ、字幕の選択条件、ツールの版、成否
@@ -638,8 +684,8 @@ tkn-youtube-note import-raw --metadata "<metadata-file>" --captions "<captions-f
 
 | ノート     | 新規作成時の保存先                                                  | 既存ノートの見つけ方                               |
 | ---------- | ------------------------------------------------------------------- | -------------------------------------------------- |
-| 文字起こし | `source_root/<公開年>/<公開日など>_<タイトル>.md`                   | `source_root` 以下の Frontmatter `url`（動画 ID）  |
-| 要約       | 文字起こしのファイル名 ＋ プロンプト ID の先頭8桁                   | `summary_root` 以下の `url` と `promptId` の組     |
+| 文字起こし | `<source_notes.dir>/<公開年>/<公開日など>_<タイトル>.md`            | `source_notes.dir` 以下の Frontmatter `url`（動画 ID） |
+| 要約       | 文字起こしのファイル名 ＋ プロンプト ID の先頭8桁                   | `summary_notes.dir` 以下の `url` と `promptId` の組    |
 
 ファイル名ではなく Frontmatter で識別するため、同じ保存先の中であれば**ファイル名の変更やフォルダ移動をしても追跡されます**。
 既存ノートを再生成するときは `noteId` と `created` を保持し、`updated` を更新します。
@@ -678,9 +724,9 @@ sequenceDiagram
     App->>App: 組み込みの既定値を用意
     App->>Config: 存在する config.yaml を優先順に読む
     Note over App,Config: ユーザー共通 → 作業フォルダ → --config の指定先
-    Config-->>App: 保存先・generation・字幕取得設定
-    App->>App: CLI オプションで上書きし、値を検証
-    Note over App: 保存先と生成プロファイルを決定（接続条件は生成直前に Bridge から解決）
+    Config-->>App: sources・genai_profiles・generation・字幕取得設定
+    App->>App: ファイルごとに検証して統合し、CLI オプションを適用
+    Note over App: source（保存先）・生成プロファイル・接続先を決定
 ```
 
 #### 2. 字幕を取得し、文字起こしノートを作る（生成AIは使わない）
@@ -689,8 +735,8 @@ sequenceDiagram
 sequenceDiagram
     participant App as 取得・文字起こし処理
     participant YouTube as YouTube
-    participant Raw as raw_root
-    participant Source as source_root
+    participant Raw as raw.dir
+    participant Source as source_notes.dir
 
     App->>YouTube: yt-dlp で動画情報を要求
     YouTube-->>App: 動画情報と字幕トラック一覧
@@ -709,7 +755,7 @@ sequenceDiagram
 sequenceDiagram
     participant App as 要約処理
     participant Profile as 要約プロファイル
-    participant Source as source_root
+    participant Source as source_notes.dir
     participant Bridge as Bridge
     participant AI as 生成AI（CLI / API）
 
@@ -717,7 +763,7 @@ sequenceDiagram
     App->>App: 版とハッシュを検証
     App->>Source: 文字起こしノートを検証して読む
     Source-->>App: 動画タイトル・URL・字幕全文
-    App->>Bridge: 接続プロファイルを読み込み、生成を要求
+    App->>Bridge: 設定の接続プロファイルを渡し、生成を要求
     Bridge->>AI: 生成を要求（1回のみ。自動再試行・接続先の切り替えはしない）
     AI-->>Bridge: 生成結果
     Bridge->>Bridge: JSON を出力スキーマで検証
@@ -725,15 +771,15 @@ sequenceDiagram
     App->>App: 要約固有の内容制約を検証
 ```
 
-接続先の呼び出し・認証・タイムアウト・JSON の検証は Bridge が、プロンプトの管理・内容の検証・保存と再利用の判定はこの CLI が担当します。
+接続先の呼び出し・認証・タイムアウト・JSON の検証は Bridge が、接続先の設定・プロンプトの管理・内容の検証・保存と再利用の判定はこの CLI が担当します。
 
 #### 4. 要約ノートと実行レポートを保存する
 
 ```mermaid
 sequenceDiagram
     participant App as tkn-youtube-note
-    participant Summary as summary_root
-    participant Reports as reports_root
+    participant Summary as summary_notes.dir
+    participant Reports as state_dir/reports
     actor User as 利用者
 
     App->>App: template.md で Markdown に整形し、形式を検証
@@ -742,7 +788,7 @@ sequenceDiagram
     App-->>User: 標準エラーに完了ログ、標準出力に status・path・report
 ```
 
-再実行時に要約を再利用できる場合は、手順3（Bridge の読み込みと生成AIの呼び出し）が丸ごと省略されます。
+再実行時に要約を再利用できる場合は、手順3（生成AIの呼び出し）が丸ごと省略されます。
 
 ### 品質のための検証と生成方針
 
@@ -766,11 +812,68 @@ tkn-youtube-note --version
 
 更新で要約プロファイル（出力スキーマやテンプレート）が変わった場合、既存要約を新しい条件で作り直すには `--force` が必要です（[要約が再生成される条件](#要約が再生成される条件)）。作り直さなくても、既存ノートは古い形式のまま検証できます。
 
+### 設定を 2.0.0 に移す
+
+設定ファイルの形式 `1.0.0` は読まなくなりました。`schema_version: "1.0.0"` の設定を読むと、移し先のキーを示してエラーで止まります。
+次の表のとおりに書き換え、`schema_version` を `"2.0.0"` にします。ノート・取得データの形と保存場所は変わらないため、作り直しは要りません。
+
+| 1.0.0 のキー                                       | 2.0.0 のキー                                                                      |
+| -------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `raw_root`                                         | `sources.<name>.raw.dir`                                                          |
+| `source_root`                                      | `sources.<name>.source_notes.dir`                                                 |
+| `summary_root`                                     | `sources.<name>.summary_notes.dir`                                                |
+| `reports_root`                                     | `state_dir`（レポートは `<state_dir>/reports`。既定の場所のままなら書かない）     |
+| `generation.active_profile`                        | `generation.default_profile`                                                      |
+| `generation.summary_profile`                       | `generation.profiles.<name>.prompt_profile`                                       |
+| `generation.profiles.<name>.bridge_profile`        | `generation.profiles.<name>.genai_profile`（`genai_profiles` の名前）              |
+| `generation.profiles.<name>.overrides`             | `genai_profiles.<name>` の項目                                                    |
+| Bridge の `~/.tkn/genai_bridge/config.yaml` の接続 | `genai_profiles.<name>` に同じ項目を書き写す                                      |
+
+例えば、次の 1.0.0 の設定と Bridge の `codex-high` は、
+
+```yaml
+schema_version: "1.0.0"
+summary_root: 'C:\path\to\vault\YouTube'
+generation:
+  summary_profile: default-ja
+  active_profile: codex-high
+  profiles:
+    codex-high:
+      bridge_profile: codex-high
+```
+
+2.0.0 では次のようになります。
+
+```yaml
+schema_version: "2.0.0"
+sources:
+  youtube:
+    summary_notes:
+      dir: 'C:\path\to\vault\YouTube'
+genai_profiles:
+  codex-high:            # Bridge の設定から書き写す
+    provider: codex
+    model: gpt-6.2-sol
+    reasoning_effort: high
+    timeout_seconds: 1800
+generation:
+  default_profile: codex-high
+  profiles:
+    codex-high:
+      genai_profile: codex-high
+      prompt_profile: default-ja
+```
+
+書き換えたら、`tkn-youtube-note config list` で `selected` と `generationResolved` を確かめてください。
+1.0.0 の設定ファイルの相対パスは、コマンドを実行したフォルダが基準でした。2.0.0 では設定ファイルのフォルダが基準です。
+
+CLI オプションも変わりました。`--raw-root`・`--source-root`・`--summary-root` は `--source` と source の設定に、`--reports-root` は `--state-dir` に、`--bridge-profile` は `--genai-profile` に、`--summary-profile` は `--prompt-profile` に替わります。
+
 ### ノートの状態を確認する
 
 ```shell
 tkn-youtube-note validate "<summary-note>"
-tkn-youtube-note status "<summary-note>" --summary-profile default-ja
+tkn-youtube-note status "<summary-note>" --prompt-profile default-ja
 ```
 
 | コマンド   | 確認すること                                                                                                   |
@@ -799,18 +902,18 @@ tkn-youtube-note migrate-notes --authors-only --dry-run --json --full-output
 表示された JSON を `.local/data/<datetime_work-id>/author-plan.json` へ UTF-8 で保存し、`planned` の変更内容を確認してから適用します。
 
 ```shell
-tkn-youtube-note migrate-notes --authors-only --apply-plan ".local/data/<datetime_work-id>/author-plan.json" --backup-root .local/data/20261013T090000_summary-authors --reports-root .local/state/20261013T090000_summary-authors
+tkn-youtube-note migrate-notes --authors-only --apply-plan ".local/data/<datetime_work-id>/author-plan.json" --backup-root .local/backups/20261013T090000_summary-authors --state-dir .local/state/20261013T090000_summary-authors
 ```
 
-- `source_root` と `summary_root` 内で、動画 URL とノート ID・参照先を照合します。`.local` 配下のバックアップは走査しません。
+- 選んだ source の `source_notes.dir` と `summary_notes.dir` 内で、動画 URL とノート ID・参照先を照合します。`.local` 配下のバックアップは走査しません。
 - 欠落・`null`・空文字・空配列だけを補完します。既に同じ値があれば変更しません。異なる既存値、発信者不明、対応元の重複や矛盾は `blocked` として保持します。
 - `--authors-only` は参照修復や形式宣言の変更を行いません。本文、他の項目、日時、レビュー状態、生成時のプロファイル情報も保持します。形式の宣言がない古い要約も補完対象です。
 - `author` は過去の要約にも追加できる任意項目です。ノートの `schemaVersion` は維持し、新規生成用テンプレートの版だけを更新しています。補完済みの古いノートを `status` で確認すると、生成時の版を保持しているため現在のテンプレートとは異なると表示される場合があります。
-- 計画作成後にノートや文字起こしが変わっていれば適用を拒否します。`--backup-root` に変更前の原本、`--reports-root` に計画と適用結果を保存します。`--backup-root` を省略した場合は従来どおりレポートと同じ実行フォルダにバックアップを保存します。
+- 計画作成後にノートや文字起こしが変わっていれば適用を拒否します。`--backup-root` に変更前の原本、`--state-dir` の `reports/` に計画と適用結果を保存します。`--backup-root` を省略した場合は従来どおりレポートと同じ実行フォルダにバックアップを保存します。
 
 ### 古いノートの参照と形式宣言を修復する
 
-`migrate-notes` は `source_root` と `summary_root` の中を検索し、要約から文字起こしへの参照（`source`）の修復と、一部の古い形式宣言の更新を行います。
+`migrate-notes` は、選んだ source の `source_notes.dir` と `summary_notes.dir` の中を検索し、要約から文字起こしへの参照（`source`）の修復と、一部の古い形式宣言の更新を行います。
 
 > [!WARNING]
 > 通常実行はファイルを書き換えます。必ず先に計画を保存して確認してください。
@@ -840,7 +943,7 @@ tkn-youtube-note migrate-notes --authors-only --apply-plan ".local/data/<datetim
 - 変更するのは計画に載った Frontmatter の項目だけです。本文、独自に追加した項目、`reviewStatus`・`noteId`・`created`・`updated`、BOM、改行コードは保持します。
 - 適用時には計画を再計算してファイルのハッシュを照合します。計画後にノートを編集した場合は、計画を作り直してください。
 - `blocked` が残っていても `planned` の項目は適用されますが、終了コードは `1` になります。
-- 原本のバックアップと対象の対応は `reports_root/migrations/` の `result.json` に記録されます。結果を確認し終えるまでバックアップは残してください。修復後にもう一度計画を作り、`unchanged` になっていることを確認すると確実です。
+- 原本のバックアップと対象の対応は `<state_dir>/reports/migrations/` の `result.json` に記録されます。結果を確認し終えるまでバックアップは残してください。修復後にもう一度計画を作り、`unchanged` になっていることを確認すると確実です。
 
 ## 開発
 
@@ -867,7 +970,7 @@ uv tool install -e . --reinstall
 
 ### Bridge の更新
 
-Bridge は `pyproject.toml` に固定したコミットの ZIP URL から取得しています。更新するときは次の順に行います。
+Bridge は `pyproject.toml` に固定したコミットの ZIP URL から取得し、この CLI と一緒にインストールされます。接続先の設定は、この CLI の `genai_profiles` が持ちます。更新するときは次の順に行います。
 
 1. `pyproject.toml` の URL に含まれるコミット ID を変更する
 2. `uv lock` で `uv.lock` を更新する

@@ -1,4 +1,8 @@
-"""Adapt application summary resources to the shared generation runtime."""
+"""Adapt application summary resources to the GenAI Bridge runtime.
+
+The connection comes from this application's genai_profiles; Bridge configuration files are
+never loaded.
+"""
 
 from __future__ import annotations
 
@@ -6,16 +10,17 @@ import logging
 from copy import deepcopy
 from typing import Any
 
+from pydantic import ValidationError
 from tkn_genai_bridge import (
     GenAIError,
     GenerationRequest,
     Profile,
     ProviderError,
     Runtime,
-    load_profile,
 )
 from tkn_genai_bridge.models import PROVIDER_NAMES
 
+from youtube_note_pipeline.config import DEFAULT_GENAI_PROFILE, default_genai_profiles
 from youtube_note_pipeline.models import SummaryRequest
 from youtube_note_pipeline.prompting import render_summary_prompt
 from youtube_note_pipeline.providers.base import ProviderExecutionError, ProviderResult
@@ -48,27 +53,39 @@ def _execution_error(exc: GenAIError) -> ProviderExecutionError:
 class BridgeProvider:
     def __init__(
         self,
-        bridge_profile: str = "codex-default",
+        connection: Profile | None = None,
         summary_profile: str = DEFAULT_SUMMARY_PROFILE,
         *,
+        profile_name: str | None = None,
         model: str | None = None,
         timeout_seconds: float | None = None,
-        overrides: dict[str, Any] | None = None,
     ) -> None:
         self.profile = load_summary_profile(summary_profile)
-        self.bridge_profile = bridge_profile
+        if connection is None:
+            connection = default_genai_profiles()[DEFAULT_GENAI_PROFILE]
+            profile_name = profile_name or DEFAULT_GENAI_PROFILE
+        self.connection = connection
+        self.profile_name = profile_name
         self.model = model
         self.timeout_seconds = timeout_seconds
-        self.overrides = deepcopy(overrides or {})
 
     def _connection(self) -> Profile:
-        # Resolve lazily: an unchanged note needs no provider configuration or runtime.
-        overrides = deepcopy(self.overrides)
+        updates: dict[str, Any] = {}
         if self.model is not None:
-            overrides["model"] = self.model
+            updates["model"] = self.model
         if self.timeout_seconds is not None:
-            overrides["timeout_seconds"] = self.timeout_seconds
-        return load_profile(self.bridge_profile, overrides=overrides)
+            updates["timeout_seconds"] = self.timeout_seconds
+        if not updates:
+            return self.connection
+        try:
+            return Profile.model_validate(deepcopy(self.connection.model_dump()) | updates)
+        except ValidationError as exc:
+            raise ProviderExecutionError(
+                "invalid GenAI profile override", error_details={"code": "invalid_config"},
+            ) from exc
+
+    def _runtime(self, connection: Profile) -> Runtime:
+        return Runtime(connection, profile_name=self.profile_name)
 
     def _request(self, request: SummaryRequest | None) -> GenerationRequest:
         return GenerationRequest(
@@ -83,7 +100,7 @@ class BridgeProvider:
     def plan(self, request: SummaryRequest | None = None) -> dict[str, Any]:
         try:
             connection = self._connection()
-            with Runtime(connection) as runtime:
+            with self._runtime(connection) as runtime:
                 plan = runtime.plan(self._request(request)).model_dump(mode="json")
         except GenAIError as exc:
             raise _execution_error(exc) from exc
@@ -103,7 +120,7 @@ class BridgeProvider:
 
     def generate(self, request: SummaryRequest) -> ProviderResult:
         try:
-            with Runtime(self._connection()) as runtime:
+            with self._runtime(self._connection()) as runtime:
                 result = runtime.generate(self._request(request))
         except GenAIError as exc:
             raise _execution_error(exc) from exc

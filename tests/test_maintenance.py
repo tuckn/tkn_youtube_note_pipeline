@@ -4,10 +4,11 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from app_config import write_app_config
 from test_pipeline import FakeProvider
 
 from youtube_note_pipeline import cli, pipeline
-from youtube_note_pipeline.config import PipelineConfig
+from youtube_note_pipeline.config import PipelineConfig, resolve_config
 from youtube_note_pipeline.contracts import summary_currency
 from youtube_note_pipeline.migration import apply_migration, patch_metadata, plan_migration
 from youtube_note_pipeline.naming import path_to_file_uri
@@ -186,8 +187,7 @@ def test_output_contract_change_requires_force_even_with_new_prompt(setup_notes)
 
 def test_all_mutation_previews_are_read_only(setup_notes, tmp_path, monkeypatch, capsys):
     config, manifest, source, summary, _ = setup_notes
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(json.dumps(config.model_dump(mode="json")), encoding="utf-8")
+    config_path = write_app_config(tmp_path / "config.yaml", config)
     monkeypatch.setattr("youtube_note_pipeline.config.global_config_path", lambda: config_path)
     monkeypatch.setattr("subprocess.run", Mock(side_effect=AssertionError("external process")))
     monkeypatch.setattr(pipeline, "acquire", Mock(side_effect=AssertionError("network")))
@@ -230,11 +230,18 @@ def test_import_stage_reports_unchanged_when_capture_reused(setup_notes):
 
 
 @pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])
-def test_provider_timeout_rejects_invalid_values(setup_notes, timeout):
-    config, *_ = setup_notes
-    config.generation.selected.overrides["timeout_seconds"] = timeout
-    with pytest.raises(RuntimeError, match="invalid_config"):
-        pipeline.provider_for_config(config).plan()
+def test_provider_timeout_rejects_invalid_values(tmp_path, monkeypatch, timeout):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setattr(
+        "youtube_note_pipeline.config.global_config_path", lambda: tmp_path / "missing.yaml",
+    )
+    with pytest.raises(ValueError, match="invalid GenAI profile override"):
+        resolve_config(overrides={"provider_timeout_seconds": timeout})
+    config_path = write_app_config(tmp_path / "config.yaml", genai_profiles={
+        "codex-gpt62sol": {"timeout_seconds": timeout},
+    })
+    with pytest.raises(ValueError, match="timeout_seconds"):
+        resolve_config(explicit_config=config_path)
 
 
 def test_removed_description_is_rejected_by_both_output_contracts():

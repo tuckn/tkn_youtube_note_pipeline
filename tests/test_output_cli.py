@@ -236,9 +236,10 @@ def test_real_import_dry_run_pipe_and_redirect_are_read_only(tmp_path, json_outp
     root = tmp_path / "app"
     config = tmp_path / "test.yaml"
     config.write_text(json.dumps({
-        "schema_version": "1.0.0", **{name: str(root / name) for name in (
-            "raw_root", "source_root", "summary_root", "reports_root",
-        )},
+        "schema_version": "2.0.0", "state_dir": str(root / "state"),
+        "sources": {"test": {kind: {"dir": str(root / kind)} for kind in (
+            "raw", "source_notes", "summary_notes",
+        )}},
     }), encoding="utf-8")
     code = (
         "import sys; from pathlib import Path; "

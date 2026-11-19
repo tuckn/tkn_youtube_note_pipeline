@@ -1,15 +1,23 @@
-"""Configuration discovery and precedence."""
+"""Layered settings: named sources, GenAI connections and generation profiles.
+
+Every setting, including the GenAI connection, comes from this application's config.yaml
+files; the shared GenAI Bridge configuration is never read. Relative paths are resolved
+against the config file that defines them.
+"""
 
 from __future__ import annotations
 
 import os
+import re
 from copy import deepcopy
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Any, get_args, get_origin
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from tkn_genai_bridge import Profile as GenAIProfile
+from yaml.constructor import ConstructorError
 
 from youtube_note_pipeline.summary_resources import (
     BUILT_IN_SUMMARY_PROFILES,
@@ -18,125 +26,181 @@ from youtube_note_pipeline.summary_resources import (
 
 APP_DIRECTORY = "youtube_note_pipeline"
 DEFAULT_CONFIG_RESOURCE = "resources/config.example.yaml"
-CONFIG_SCHEMA_VERSION: Literal["1.0.0"] = "1.0.0"
+CONFIG_SCHEMA_VERSION = "2.0.0"
+_SUPPORTED_SCHEMA_VERSION = re.compile(r"2\.0\.(0|[1-9]\d*)")
+_NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
+BUILT_IN = "built-in defaults"
+CLI = "CLI options"
+# Used when no source is defined; its folders are the application data folders.
+IMPLICIT_SOURCE = "default"
+DEFAULT_GENERATION_PROFILE = "default"
+DEFAULT_GENAI_PROFILE = "codex-gpt62sol"
+DEFAULT_MODEL = "gpt-6.2-sol"
+_LEGACY_HINT = (
+    "configuration 1.0.0 is no longer read: move raw_root, source_root and summary_root "
+    "to sources.<name>.raw.dir, source_notes.dir and summary_notes.dir, reports_root to "
+    "state_dir (reports go to <state_dir>/reports), generation.active_profile to "
+    "generation.default_profile, generation.summary_profile to "
+    "generation.profiles.<name>.prompt_profile, and each bridge_profile to a "
+    "genai_profiles entry named by generation.profiles.<name>.genai_profile. Relative paths "
+    "now follow the folder of the config file instead of the current folder; write absolute "
+    "paths to keep the old locations"
+)
+_LEGACY_KEYS = {"raw_root", "source_root", "summary_root", "reports_root"}
+_MERGE_TAG = "tag:yaml.org,2002:merge"
+_STR_TAG = "tag:yaml.org,2002:str"
+# A setting's place: mapping keys and list indexes. Names may contain dots.
+SettingPath = tuple[str | int, ...]
 
 
-def _setting_paths(value: Any, prefix: str = "") -> list[str]:
-    if isinstance(value, dict) and value:
-        return [
-            path for key, item in value.items()
-            for path in _setting_paths(item, f"{prefix}.{key}" if prefix else str(key))
-        ]
-    if isinstance(value, list) and value:
-        return [
-            path for index, item in enumerate(value)
-            for path in _setting_paths(item, f"{prefix}[{index}]")
-        ]
-    return [prefix]
+class UniqueLoader(yaml.SafeLoader):
+    """Reject duplicate and non-string keys instead of silently keeping the last value.
+
+    Keys are checked as written, before merge keys (<<) are expanded, so a mapping may still
+    override the keys that a merge brings in.
+    """
+
+    def construct_document(self, node: yaml.Node) -> Any:
+        self._check_keys(node, set())
+        return super().construct_document(node)  # type: ignore[no-untyped-call]
+
+    def _check_keys(self, node: yaml.Node, seen: set[int]) -> None:
+        if id(node) in seen:
+            return
+        seen.add(id(node))
+        if isinstance(node, yaml.MappingNode):
+            keys: list[str] = []
+            merges = 0
+            for key, value in node.value:
+                if key.tag == _MERGE_TAG:
+                    # One << per mapping; it may list several sources: <<: [*a, *b].
+                    merges += 1
+                    if merges > 1:
+                        raise ConstructorError(
+                            None, None, "YAML keys must be unique strings", key.start_mark,
+                        )
+                else:
+                    if not isinstance(key, yaml.ScalarNode) or key.tag != _STR_TAG:
+                        raise ConstructorError(
+                            None, None, "YAML keys must be unique strings", key.start_mark,
+                        )
+                    if key.value in keys:
+                        raise ConstructorError(
+                            None, None, "YAML keys must be unique strings", key.start_mark,
+                        )
+                    keys.append(key.value)
+                self._check_keys(value, seen)
+        elif isinstance(node, yaml.SequenceNode):
+            for item in node.value:
+                self._check_keys(item, seen)
 
 
-def _merge(
-    base: dict[str, Any], layer: dict[str, Any],
-    winning_sources: dict[str, str] | None = None,
-    source: str = "built-in defaults", prefix: str = "",
-) -> dict[str, Any]:
-    result = deepcopy(base)
-    for key, value in layer.items():
-        name = f"{prefix}.{key}" if prefix else key
-        if isinstance(value, dict) and isinstance(result.get(key), dict):
-            result[key] = _merge(result[key], value, winning_sources, source, name)
-            if value and winning_sources is not None:
-                winning_sources.pop(name, None)
-        else:
-            result[key] = deepcopy(value)
-            if winning_sources is not None:
-                for path in list(winning_sources):
-                    if path == name or path.startswith((f"{name}.", f"{name}[")):
-                        del winning_sources[path]
-                winning_sources.update(dict.fromkeys(_setting_paths(value, name), source))
-    return result
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
 
 
-def _selected_values(
-    values: dict[str, Any],
-) -> tuple[str, dict[str, Any]]:
-    generation = values.get("generation", {})
-    if not isinstance(generation, dict):
-        raise ValueError("generation must be a mapping")
-    active = generation.get("active_profile", "codex")
-    profiles = generation.get("profiles", {})
-    if not isinstance(active, str) or not isinstance(profiles, dict):
-        raise ValueError("generation requires an active_profile name and profiles mapping")
-    if active not in profiles:
-        raise ValueError("generation.active_profile must name an entry in generation.profiles")
-    selected = profiles.get(active, {})
-    if not isinstance(selected, dict) or not isinstance(selected.get("overrides", {}), dict):
-        raise ValueError("generation profile and overrides must be mappings")
-    return active, selected
+class Folder(StrictModel):
+    # null: the application data folder of the same kind.
+    dir: str | None = Field(default=None, min_length=1)
 
 
-class GenerationProfile(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class SourceGeneration(StrictModel):
+    # null: generation.default_profile.
+    profile: str | None = Field(default=None, min_length=1)
 
-    bridge_profile: str = Field(min_length=1)
-    overrides: dict[str, Any] = Field(default_factory=dict)
 
-    @field_validator("bridge_profile")
+class Source(StrictModel):
+    raw: Folder = Field(default_factory=Folder)
+    source_notes: Folder = Field(default_factory=Folder)
+    summary_notes: Folder = Field(default_factory=Folder)
+    generation: SourceGeneration = Field(default_factory=SourceGeneration)
+
+
+def _check_prompt_profile(value: str) -> str:
+    if value not in BUILT_IN_SUMMARY_PROFILES:
+        raise ValueError(f"prompt_profile must be one of: {', '.join(BUILT_IN_SUMMARY_PROFILES)}")
+    return value
+
+
+class GenerationProfile(StrictModel):
+    genai_profile: str = Field(default=DEFAULT_GENAI_PROFILE, min_length=1)
+    prompt_profile: str = DEFAULT_SUMMARY_PROFILE
+
+    @field_validator("prompt_profile")
     @classmethod
-    def validate_bridge_profile(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("bridge_profile must not be blank")
-        return value
+    def validate_prompt_profile(cls, value: str) -> str:
+        return _check_prompt_profile(value)
 
 
-class GenerationConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+def _default_generation_profiles() -> dict[str, GenerationProfile]:
+    return {DEFAULT_GENERATION_PROFILE: GenerationProfile()}
 
-    summary_profile: str = DEFAULT_SUMMARY_PROFILE
-    active_profile: str = Field(default="codex", min_length=1)
-    profiles: dict[str, GenerationProfile] = Field(
-        default_factory=lambda: {"codex": GenerationProfile(bridge_profile="codex-default")}
-    )
 
-    @field_validator("summary_profile")
-    @classmethod
-    def validate_summary_profile(cls, value: str) -> str:
-        if value not in BUILT_IN_SUMMARY_PROFILES:
-            allowed = ", ".join(BUILT_IN_SUMMARY_PROFILES)
-            raise ValueError(f"summary_profile must be one of: {allowed}")
-        return value
+class Generation(StrictModel):
+    default_profile: str = Field(default=DEFAULT_GENERATION_PROFILE, min_length=1)
+    profiles: dict[str, GenerationProfile] = Field(default_factory=_default_generation_profiles)
 
-    @model_validator(mode="after")
-    def validate_active_profile(self) -> Self:
-        if any(not name.strip() for name in self.profiles):
-            raise ValueError("generation profile names must not be blank")
-        if self.active_profile not in self.profiles:
-            raise ValueError("generation.active_profile must name an entry in generation.profiles")
-        return self
 
-    @property
-    def selected(self) -> GenerationProfile:
-        return self.profiles[self.active_profile]
+def default_genai_profiles() -> dict[str, GenAIProfile]:
+    return {
+        DEFAULT_GENAI_PROFILE: GenAIProfile(
+            provider="codex", model=DEFAULT_MODEL, timeout_seconds=1800.0,
+        ),
+        "codex-default": GenAIProfile(provider="codex"),
+        "claude-default": GenAIProfile(provider="claude-code"),
+        "copilot-default": GenAIProfile(provider="github-copilot"),
+        "antigravity-default": GenAIProfile(provider="antigravity"),
+    }
+
+
+class Settings(StrictModel):
+    """The merged config.yaml layers, before one source and profile are selected."""
+
+    schema_version: str = CONFIG_SCHEMA_VERSION
+    default_source: str | None = Field(default=None, min_length=1)
+    sources: dict[str, Source] = Field(default_factory=dict)
+    fallback_languages: list[str] = Field(default_factory=list)
+    state_dir: str | None = Field(default=None, min_length=1)
+    genai_profiles: dict[str, GenAIProfile] = Field(default_factory=default_genai_profiles)
+    generation: Generation = Field(default_factory=Generation)
+
+
+def _default_connection() -> GenAIProfile:
+    return default_genai_profiles()[DEFAULT_GENAI_PROFILE]
 
 
 class PipelineConfig(BaseModel):
+    """Settings resolved for one command: one source and one generation profile."""
+
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal["1.0.0"] = CONFIG_SCHEMA_VERSION
     raw_root: Path
     source_root: Path
     summary_root: Path
     reports_root: Path
-    generation: GenerationConfig = Field(default_factory=GenerationConfig)
     fallback_languages: list[str] = Field(default_factory=list)
+    source: str = IMPLICIT_SOURCE
+    generation_profile: str = DEFAULT_GENERATION_PROFILE
+    genai_profile: str = DEFAULT_GENAI_PROFILE
+    connection: GenAIProfile = Field(default_factory=_default_connection)
+    prompt_profile: str = DEFAULT_SUMMARY_PROFILE
+
+    @field_validator("prompt_profile")
+    @classmethod
+    def validate_prompt_profile(cls, value: str) -> str:
+        return _check_prompt_profile(value)
 
     @property
     def summary_profile(self) -> str:
-        return self.generation.summary_profile
+        return self.prompt_profile
 
 
 class ResolvedConfig(BaseModel):
-    config: PipelineConfig
+    settings: Settings
+    # None only when the caller allowed an unresolved selection (config list).
+    config: PipelineConfig | None
+    selection_error: str | None = None
+    selection_sources: dict[str, str] = Field(default_factory=dict)
     sources: list[str]
     winning_sources: dict[str, str] = Field(default_factory=dict)
     source_schema_versions: list[dict[str, Any]] = Field(default_factory=list)
@@ -156,19 +220,6 @@ def user_state_root() -> Path:
 
 def user_cache_root() -> Path:
     return Path.home() / ".cache" / APP_DIRECTORY
-
-
-def default_values() -> dict[str, Any]:
-    data = user_data_root()
-    return {
-        "raw_root": data / "raw",
-        "source_root": data / "source",
-        "summary_root": data / "summary",
-        "reports_root": user_state_root() / "reports",
-        "schema_version": CONFIG_SCHEMA_VERSION,
-        "generation": GenerationConfig().model_dump(),
-        "fallback_languages": [],
-    }
 
 
 def global_config_path() -> Path:
@@ -212,102 +263,453 @@ def initialize_user_config(dry_run: bool = False) -> tuple[Path, str]:
     return target, "created"
 
 
-def _load_yaml(path: Path) -> dict[str, Any]:
-    try:
-        value = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, yaml.YAMLError) as exc:
-        raise ValueError(f"cannot read config {path}: {exc}") from exc
-    if value is None:
-        return {}
-    if not isinstance(value, dict):
-        raise ValueError(f"config must be a mapping: {path}")
-    return dict(value)
+def _setting_paths(value: Any, prefix: SettingPath = ()) -> list[SettingPath]:
+    if isinstance(value, dict) and value:
+        return [
+            path for key, item in value.items()
+            for path in _setting_paths(item, (*prefix, str(key)))
+        ]
+    if isinstance(value, list) and value:
+        return [
+            path for index, item in enumerate(value)
+            for path in _setting_paths(item, (*prefix, index))
+        ]
+    return [prefix]
 
 
-def _resolve_paths(values: dict[str, Any], cwd: Path) -> dict[str, Any]:
-    result = dict(values)
-    for key in ("raw_root", "source_root", "summary_root", "reports_root"):
-        path = Path(result[key]).expanduser()
-        result[key] = path if path.is_absolute() else (cwd / path).resolve()
+def _display(path: SettingPath) -> str:
+    text = ""
+    for part in path:
+        text += f"[{part}]" if isinstance(part, int) else f".{part}" if text else part
+    return text
+
+
+def _merge(
+    base: dict[str, Any], layer: dict[str, Any],
+    winning_sources: dict[SettingPath, str], source: str, prefix: SettingPath = (),
+) -> dict[str, Any]:
+    """Merge mappings by key; lists and scalars replace the lower layer's value."""
+    result = deepcopy(base)
+    for key, value in layer.items():
+        name = (*prefix, key)
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = _merge(result[key], value, winning_sources, source, name)
+            if value:
+                winning_sources.pop(name, None)
+        else:
+            result[key] = deepcopy(value)
+            for path in list(winning_sources):
+                if path[:len(name)] == name:
+                    del winning_sources[path]
+            winning_sources.update(dict.fromkeys(_setting_paths(value, name), source))
     return result
+
+
+def _validation_message(exc: ValidationError) -> str:
+    return "; ".join(
+        f"{'.'.join(str(part) for part in row['loc'])}: {row['msg']}"
+        for row in exc.errors(include_input=False, include_context=False, include_url=False)
+    )
+
+
+def _validate(values: dict[str, Any]) -> Settings:
+    try:
+        settings = Settings.model_validate(values)
+    except ValidationError as exc:
+        # The message names each field without its input; it is the whole diagnostic.
+        raise ValueError(_validation_message(exc)) from None
+    for kind, names in (
+        ("source", settings.sources), ("generation profile", settings.generation.profiles),
+    ):
+        for name in names:
+            if _NAME.fullmatch(name) is None:
+                raise ValueError(
+                    f"{kind} name {name!r} must use lowercase letters, digits, dots, "
+                    "underscores or hyphens"
+                )
+    if any(not name.strip() for name in settings.genai_profiles):
+        raise ValueError("genai_profiles names must not be blank")
+    return settings
+
+
+class SelectionRequired(ValueError):
+    """Several sources are defined and none was chosen."""
+
+
+def _model_in(annotation: Any) -> type[BaseModel] | None:
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return annotation
+    for argument in get_args(annotation):
+        if isinstance(argument, type) and issubclass(argument, BaseModel):
+            return argument
+    return None
+
+
+def _check_fragment(value: dict[str, Any], model: type[BaseModel], path: str) -> None:
+    """Reject unknown keys of a partial model; values are validated after merging."""
+    for key, item in value.items():
+        name = f"{path}.{key}"
+        field = model.model_fields.get(key)
+        if field is None:
+            raise ValueError(f"{name}: Extra inputs are not permitted")
+        nested = _model_in(field.annotation)
+        if nested is None or not isinstance(item, dict):
+            continue
+        if get_origin(field.annotation) is dict:
+            for child, entry in item.items():
+                if isinstance(entry, dict):
+                    _check_fragment(entry, nested, f"{name}.{child}")
+        else:
+            _check_fragment(item, nested, name)
+
+
+def _validate_layer(layer: dict[str, Any]) -> None:
+    """Validate one file before merging.
+
+    A file may change only some settings of a GenAI profile defined in another file, such as
+    ollama.context_tokens, so provider-specific rules are checked on the merged profile.
+    """
+    profiles = layer.get("genai_profiles")
+    if profiles is not None:
+        if not isinstance(profiles, dict):
+            raise ValueError("genai_profiles: Input should be a valid dictionary")
+        for name, fragment in profiles.items():
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("genai_profiles names must not be blank")
+            if not isinstance(fragment, dict):
+                raise ValueError(f"genai_profiles.{name}: Input should be a valid dictionary")
+            _check_fragment(fragment, GenAIProfile, f"genai_profiles.{name}")
+    _validate({key: value for key, value in layer.items() if key != "genai_profiles"})
+
+
+def _has_legacy_keys(layer: dict[str, Any]) -> bool:
+    if _LEGACY_KEYS & set(layer):
+        return True
+    generation = layer.get("generation")
+    if not isinstance(generation, dict):
+        return False
+    if {"active_profile", "summary_profile"} & set(generation):
+        return True
+    profiles = generation.get("profiles")
+    return isinstance(profiles, dict) and any(
+        isinstance(profile, dict) and bool({"bridge_profile", "overrides"} & set(profile))
+        for profile in profiles.values()
+    )
+
+
+def _load_layer(path: Path) -> tuple[dict[str, Any], str]:
+    try:
+        value = yaml.load(path.read_text(encoding="utf-8-sig"), Loader=UniqueLoader)
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f"cannot read config {path}: {exc}") from exc
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        problem = getattr(exc, "problem", None) or "invalid YAML"
+        raise ValueError(f"invalid configuration {path}{location}: {problem}") from None
+    if not isinstance(value, dict):
+        raise ValueError(f"invalid configuration {path}: config must be a YAML mapping")
+    layer = dict(value)
+    version = layer.pop("schema_version", None)
+    if not isinstance(version, str) or _SUPPORTED_SCHEMA_VERSION.fullmatch(version) is None:
+        legacy = (isinstance(version, str) and version.startswith("1.")) or (
+            version is None and _has_legacy_keys(layer)
+        )
+        hint = f"; {_LEGACY_HINT}" if legacy else ""
+        raise ValueError(
+            f"invalid configuration {path}: schema_version must be "
+            f'"{CONFIG_SCHEMA_VERSION}" (2.0.x accepted); got {version!r}{hint}'
+        )
+    try:
+        _validate_layer(layer)
+    except ValueError as exc:
+        raise ValueError(f"invalid configuration {path}: {exc}") from exc
+    _resolve_paths(layer, path.parent)
+    return layer, version
+
+
+def _absolute(value: str, base: Path) -> str:
+    path = Path(value).expanduser()
+    # Keep absolute paths as written, so linked folders keep their configured spelling.
+    return str(path if path.is_absolute() else Path(os.path.abspath(base / path)))
+
+
+def _resolve_paths(layer: dict[str, Any], base: Path) -> None:
+    if isinstance(layer.get("state_dir"), str):
+        layer["state_dir"] = _absolute(layer["state_dir"], base)
+    for source in (layer.get("sources") or {}).values():
+        for kind in ("raw", "source_notes", "summary_notes"):
+            folder = source.get(kind) if isinstance(source, dict) else None
+            if isinstance(folder, dict) and isinstance(folder.get("dir"), str):
+                folder["dir"] = _absolute(folder["dir"], base)
+    for profile in (layer.get("genai_profiles") or {}).values():
+        cli = profile.get("cli") if isinstance(profile, dict) else None
+        if not isinstance(cli, dict):
+            continue
+        executable = cli.get("executable")
+        # A bare command name is searched on PATH; only path-like values are resolved.
+        if isinstance(executable, str) and (
+            Path(executable).is_absolute() or executable.startswith("~")
+            or "/" in executable or "\\" in executable
+            or Path(executable).drive  # Windows drive-relative, such as D:codex.exe.
+        ):
+            cli["executable"] = _absolute(executable, base)
+
+
+def _check_references(settings: Settings) -> None:
+    generation = settings.generation
+    profiles = generation.profiles
+    available = ", ".join(profiles) or "(none)"
+    if generation.default_profile not in profiles:
+        raise ValueError(
+            f"generation.default_profile {generation.default_profile!r} is not defined in "
+            f"generation.profiles (available: {available})"
+        )
+    if settings.default_source is not None and settings.default_source not in settings.sources:
+        raise ValueError(
+            f"default_source {settings.default_source!r} is not defined in sources "
+            f"(available: {', '.join(settings.sources) or '(none)'})"
+        )
+    for name, source in settings.sources.items():
+        if source.generation.profile is not None and source.generation.profile not in profiles:
+            raise ValueError(
+                f"sources.{name}.generation.profile {source.generation.profile!r} is not "
+                f"defined in generation.profiles (available: {available})"
+            )
+    for name, profile in profiles.items():
+        if profile.genai_profile not in settings.genai_profiles:
+            raise ValueError(
+                f"generation.profiles.{name}.genai_profile {profile.genai_profile!r} is not "
+                f"defined in genai_profiles (available: {', '.join(settings.genai_profiles)})"
+            )
+
+
+def _select(
+    settings: Settings, winning_sources: dict[SettingPath, str], overrides: dict[str, Any],
+) -> tuple[PipelineConfig, dict[str, str]]:
+    origins: dict[str, str] = {}
+    source_name = overrides.get("source")
+    if source_name is not None:
+        origins["source"] = CLI
+    elif settings.default_source is not None:
+        source_name = settings.default_source
+        origins["source"] = winning_sources.get(("default_source",), BUILT_IN)
+    elif len(settings.sources) == 1:
+        source_name = next(iter(settings.sources))
+        origins["source"] = "the only source in sources"
+    elif not settings.sources:
+        source_name = IMPLICIT_SOURCE
+        origins["source"] = f"{BUILT_IN} (no sources defined)"
+    else:
+        raise SelectionRequired(
+            "several sources are defined; choose one with --source or set default_source "
+            f"(available: {', '.join(settings.sources)})"
+        )
+    if settings.sources or source_name != IMPLICIT_SOURCE:
+        if source_name not in settings.sources:
+            raise ValueError(
+                f"source {source_name!r} is not defined in sources "
+                f"(available: {', '.join(settings.sources) or '(none)'})"
+            )
+        source = settings.sources[source_name]
+    else:
+        source = Source()
+
+    generation = settings.generation
+    profile_name = overrides.get("profile")
+    if profile_name is not None:
+        origins["generation_profile"] = CLI
+    elif source.generation.profile is not None:
+        profile_name = source.generation.profile
+        origins["generation_profile"] = winning_sources.get(
+            ("sources", source_name, "generation", "profile"), BUILT_IN,
+        )
+    else:
+        profile_name = generation.default_profile
+        origins["generation_profile"] = winning_sources.get(
+            ("generation", "default_profile"), BUILT_IN,
+        )
+    if profile_name not in generation.profiles:
+        raise ValueError(
+            f"generation profile {profile_name!r} is not defined in generation.profiles "
+            f"(available: {', '.join(generation.profiles)})"
+        )
+    profile = generation.profiles[profile_name]
+
+    genai_name = overrides.get("genai_profile")
+    if genai_name is not None:
+        origins["genai_profile"] = CLI
+    else:
+        genai_name = profile.genai_profile
+        origins["genai_profile"] = winning_sources.get(
+            ("generation", "profiles", profile_name, "genai_profile"), BUILT_IN,
+        )
+    if genai_name not in settings.genai_profiles:
+        raise ValueError(
+            f"GenAI profile {genai_name!r} is not defined in genai_profiles "
+            f"(available: {', '.join(settings.genai_profiles)})"
+        )
+    connection = settings.genai_profiles[genai_name]
+    updates = {
+        key: overrides[option]
+        for option, key in (("model", "model"), ("provider_timeout_seconds", "timeout_seconds"))
+        if overrides.get(option) is not None
+    }
+    if updates:
+        try:
+            connection = GenAIProfile.model_validate(connection.model_dump() | updates)
+        except ValidationError as exc:
+            raise ValueError(
+                f"invalid GenAI profile override: {_validation_message(exc)}"
+            ) from None
+        origins.update(dict.fromkeys((f"connection.{key}" for key in updates), CLI))
+
+    prompt_profile = overrides.get("prompt_profile")
+    if prompt_profile is not None:
+        origins["prompt_profile"] = CLI
+    else:
+        prompt_profile = profile.prompt_profile
+        origins["prompt_profile"] = winning_sources.get(
+            ("generation", "profiles", profile_name, "prompt_profile"), BUILT_IN,
+        )
+
+    data = user_data_root()
+    state_dir: Path | None = None
+    if overrides.get("state_dir") is not None:
+        # CLI paths follow the current folder, like any other command-line path.
+        state_dir = Path(overrides["state_dir"]).expanduser().absolute()
+        origins["state_dir"] = CLI
+    elif settings.state_dir:
+        state_dir = Path(settings.state_dir)
+    try:
+        config = PipelineConfig(
+            raw_root=Path(source.raw.dir) if source.raw.dir else data / "raw",
+            source_root=(
+                Path(source.source_notes.dir) if source.source_notes.dir else data / "source"
+            ),
+            summary_root=(
+                Path(source.summary_notes.dir) if source.summary_notes.dir else data / "summary"
+            ),
+            reports_root=(state_dir or user_state_root()) / "reports",
+            fallback_languages=list(settings.fallback_languages),
+            source=source_name,
+            generation_profile=profile_name,
+            genai_profile=genai_name,
+            connection=connection,
+            prompt_profile=prompt_profile,
+        )
+    except ValidationError as exc:
+        # The message names each field without its input; it is the whole diagnostic.
+        raise ValueError(_validation_message(exc)) from None
+    return config, origins
 
 
 def resolve_config(
     cwd: Path | None = None,
     explicit_config: Path | None = None,
     overrides: dict[str, Any] | None = None,
+    *,
+    require_selection: bool = True,
 ) -> ResolvedConfig:
-    current = (cwd or Path.cwd()).resolve()
-    values = default_values()
-    sources = ["built-in defaults"]
-    winning_sources = dict.fromkeys(_setting_paths(values), sources[0])
+    """Merge built-in defaults, user, CWD and --config files, then apply CLI selections."""
+    current = (cwd or Path.cwd()).absolute()
+    values = Settings().model_dump(mode="json")
+    sources = [BUILT_IN]
+    winning_sources = dict.fromkeys(_setting_paths(values), BUILT_IN)
     source_schema_versions: list[dict[str, Any]] = []
     candidates = [global_config_path(), current / ".tkn" / "config.yaml"]
-    if explicit_config:
-        candidates.append(explicit_config.expanduser().resolve())
+    if explicit_config is not None:
+        explicit = explicit_config.expanduser().absolute()
+        if not explicit.is_file():
+            raise ValueError(f"config file does not exist: {explicit}")
+        candidates.append(explicit)
     for path in candidates:
-        if path.exists():
-            layer = _load_yaml(path)
-            has_schema_version = "schema_version" in layer
-            source_version = layer.pop("schema_version", None)
-            if has_schema_version and source_version != CONFIG_SCHEMA_VERSION:
-                raise ValueError(
-                    f"invalid configuration: schema_version in {path} must be "
-                    f"{CONFIG_SCHEMA_VERSION}; got {source_version!r}"
-                )
-            values = _merge(values, layer, winning_sources, str(path))
-            sources.append(str(path))
-            source_schema_versions.append({
-                "path": str(path), "schema_version": source_version, "migrated": False,
-            })
-    effective_overrides = {k: v for k, v in (overrides or {}).items() if v is not None}
-    if effective_overrides:
-        generation = values["generation"]
-        if not isinstance(generation, dict) or not isinstance(generation.get("profiles"), dict):
-            raise ValueError("generation and generation.profiles must be mappings")
-        generation_overrides: dict[str, Any] = {}
-        if "profile" in effective_overrides:
-            generation_overrides["active_profile"] = effective_overrides.pop("profile")
-        if "summary_profile" in effective_overrides:
-            generation_overrides["summary_profile"] = effective_overrides.pop("summary_profile")
-        active, _ = _selected_values(_merge(values, {"generation": generation_overrides}))
-        selected: dict[str, Any] = {}
-        if "bridge_profile" in effective_overrides:
-            selected["bridge_profile"] = effective_overrides.pop("bridge_profile")
-        for cli_key, bridge_key in (
-            ("model", "model"), ("provider_timeout_seconds", "timeout_seconds"),
-        ):
-            if cli_key in effective_overrides:
-                selected.setdefault("overrides", {})[bridge_key] = effective_overrides.pop(cli_key)
-        if selected:
-            generation_overrides["profiles"] = {active: selected}
-        if generation_overrides:
-            effective_overrides["generation"] = generation_overrides
-        values = _merge(values, effective_overrides, winning_sources, "CLI options")
-        sources.append("CLI options")
+        if not path.exists():
+            continue
+        layer, version = _load_layer(path)
+        values = _merge(values, layer, winning_sources, str(path))
+        sources.append(str(path))
+        source_schema_versions.append({
+            "path": str(path), "schema_version": version, "migrated": False,
+        })
     try:
-        config = PipelineConfig.model_validate(_resolve_paths(values, current))
-    except Exception as exc:
+        settings = _validate(values)
+        _check_references(settings)
+    except ValueError as exc:
+        merged = f" (merged from {', '.join(sources[1:])})" if len(sources) > 1 else ""
+        raise ValueError(f"invalid configuration{merged}: {exc}") from exc
+    effective = {k: v for k, v in (overrides or {}).items() if v is not None}
+    if effective:
+        sources.append(CLI)
+    config: PipelineConfig | None = None
+    selection_error = None
+    origins: dict[str, str] = {}
+    try:
+        config, origins = _select(settings, winning_sources, effective)
+    except SelectionRequired as exc:
+        # Only an omitted choice is tolerated; an invalid explicit choice is always an error.
+        if require_selection:
+            raise ValueError(f"invalid configuration: {exc}") from exc
+        for name in settings.sources:
+            try:
+                _select(settings, winning_sources, effective | {"source": name})
+            except ValueError as invalid:
+                raise ValueError(
+                    f"invalid configuration for source {name!r}: {invalid}"
+                ) from invalid
+        selection_error = str(exc)
+    except ValueError as exc:
         raise ValueError(f"invalid configuration: {exc}") from exc
+    public = public_settings(settings)
     return ResolvedConfig(
-        config=config, sources=sources,
+        settings=settings,
+        config=config,
+        selection_error=selection_error,
+        selection_sources=origins,
+        sources=sources,
         winning_sources={
-            path: winning_sources.get(path, "built-in defaults")
-            for path in _setting_paths(public_config(config))
+            _display(path): winning_sources.get(path, BUILT_IN)
+            for path in _setting_paths(public)
         },
         source_schema_versions=source_schema_versions,
     )
 
 
-def public_config(config: PipelineConfig) -> dict[str, Any]:
-    values = config.model_dump(mode="json", exclude_none=True)
-    for profile in values["generation"]["profiles"].values():
-        profile["overrides"] = _without_secrets(profile["overrides"])
+def public_settings(settings: Settings) -> dict[str, Any]:
+    values = settings.model_dump(mode="json")
+    values["genai_profiles"] = {
+        name: _public_profile(profile) for name, profile in values["genai_profiles"].items()
+    }
     return values
 
 
+def public_selection(config: PipelineConfig) -> dict[str, Any]:
+    return {
+        "source": config.source,
+        "raw_dir": str(config.raw_root),
+        "source_notes_dir": str(config.source_root),
+        "summary_notes_dir": str(config.summary_root),
+        "reports_dir": str(config.reports_root),
+        "fallback_languages": list(config.fallback_languages),
+        "generation_profile": config.generation_profile,
+        "genai_profile": config.genai_profile,
+        "prompt_profile": config.prompt_profile,
+        "connection": _public_profile(config.connection.model_dump(mode="json")),
+    }
+
+
+def _public_profile(profile: dict[str, Any]) -> dict[str, Any]:
+    """Hide credential-like settings; profile and pricing model names are names, not fields."""
+    public = _without_secrets({key: item for key, item in profile.items() if key != "pricing"})
+    if "pricing" in profile:
+        public["pricing"] = {
+            model: _without_secrets(prices) for model, prices in profile["pricing"].items()
+        }
+    return dict(public)
+
+
 def _without_secrets(value: Any) -> Any:
-    """Omit credential fields even in inactive profiles' unvalidated overrides."""
+    """Omit credential-like fields from displayed connection settings."""
     if isinstance(value, dict):
         secret_names = {
             "api_key", "password", "secret", "token", "authorization", "credentials",

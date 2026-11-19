@@ -5,6 +5,43 @@
 日付はリリース公開日ではなく、該当変更のコミット日です。
 同じバージョンのまま追加された変更も、そのバージョンの項目に含めます。
 
+## Unreleased
+
+### 変更（互換性なし）
+
+- 設定ファイルの形式を `2.0.0` にし、後に作った tkn_img_note などの CLI と同じ
+  `sources`・`genai_profiles`・`generation` の区分にそろえました。`1.0.0` の設定は読まず、
+  移し先のキーをエラーで示します。移し方は README の「設定を 2.0.0 に移す」にあります。
+  ノート・取得データの形と保存場所は変わらないため、作り直しは要りません。
+  - 保存先は `sources.<名前>` の `raw.dir`・`source_notes.dir`・`summary_notes.dir` にまとめます。
+    コマンドは `--source <名前>` で選び、省略時は `default_source`、それもなければ唯一の source を使います。
+    source が1つもなければ、これまでの既定と同じ `~/.tkn/youtube_note_pipeline/data/` を使います。
+  - 実行レポートの保存先 `reports_root` は `state_dir`（既定 `~/.tkn/youtube_note_pipeline/state`）に替わり、
+    その下の `reports/` に保存します。既定の場所は変わりません。
+  - 生成AIの接続（provider・model・推論の強さ・待機上限）は、この CLI の `genai_profiles` に書きます。
+    tkn-genai-bridge の設定ファイル（`~/.tkn/genai_bridge/config.yaml`）は読まなくなり、
+    Bridge を別に入れて設定する手順も要りません。Bridge は、依存として固定したライブラリとしてだけ使います。
+    接続の設定が他のツールと共有の設定に分かれていると、この CLI だけでは接続先が決まらず、
+    設定を読み違えやすかったためです。
+  - `generation.active_profile` は `generation.default_profile` に、`generation.summary_profile` は
+    `generation.profiles.<名前>.prompt_profile` に、`bridge_profile` は `genai_profile` に替わりました。
+    `overrides` はなくなり、接続の値は `genai_profiles` に書きます。
+  - 設定ファイルの相対パスは、コマンドを実行したフォルダではなく、その設定ファイルのフォルダを基準にします。
+  - `schema_version` のない設定ファイル、重複した YAML のキー、`--config` で指定した存在しないファイルを、
+    読み飛ばさずにエラーにします（YAML のマージキー `<<` は使えます）。設定のエラーには、そのファイルのパスを示します。
+  - 1つのファイルは、別のファイルで定義した `genai_profiles` の一部の項目だけを書き換えられます。
+    provider と固有の設定の組み合わせは、統合した後に検証します。
+- 既定の生成AIを、Codex CLI の GPT-6.2 Sol（`genai_profiles.codex-gpt62sol`、待機上限1800秒）にしました。
+  これまでは Bridge の `codex-default`（Codex CLI の既定モデル、待機上限300秒）でした。
+  モデルが変わっても、既存の要約は再生成しません。
+- CLI オプションの `--raw-root`・`--source-root`・`--summary-root`・`--reports-root`・`--bridge-profile`・
+  `--summary-profile` をなくし、`--source`・`--state-dir`・`--genai-profile`・`--prompt-profile` を足しました。
+  `--profile`・`--model`・`--provider-timeout-seconds` は残します。
+- `config list` は、統合した設定（`values`。すべての source と `genai_profiles` を含む）に加え、
+  このコマンドで使う source・保存先・生成プロファイル・接続先（`selected`）と、それぞれの決定元（`selected_from`）を表示します。
+  要約プロファイルの来歴は `values.summary_profile_details` から `prompt_profile_details` に移りました。
+  source を選べないときも設定を表示し、`selection_error` に理由を示します。
+
 ## 0.4.0 — Unreleased
 
 ### 変更
