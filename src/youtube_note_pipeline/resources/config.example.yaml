@@ -42,7 +42,9 @@ audio_transcription:
   # Always local/NAME or cloud/NAME. cloud/ profiles upload the audio and need
   # --allow-cloud-upload on each run; that approval cannot be saved here.
   profile: local/local-small
-  language: null  # null: the language in the video metadata, e.g. ja.
+  # local/ profiles only, e.g. ja. null: the video metadata language, then the profile's.
+  # cloud/ profiles use their own locale.
+  language: null
   max_duration_seconds: 7200  # Longer videos (or an unknown length) are not downloaded.
 
 # Generative AI connection settings live in this file. No GenAI Bridge config is read.

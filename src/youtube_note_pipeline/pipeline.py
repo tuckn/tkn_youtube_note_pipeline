@@ -33,6 +33,7 @@ from youtube_note_pipeline.prompting import PROMPT_ENVELOPE_VERSION
 from youtube_note_pipeline.providers import BridgeProvider, ProviderExecutionError, SummaryProvider
 from youtube_note_pipeline.raw import acquire, canonical_video_url, import_raw
 from youtube_note_pipeline.validation import (
+    caption_tail_reference,
     validate_manifest,
     validate_source,
     validate_source_against_manifest,
@@ -123,7 +124,9 @@ def build_source(
             errors = validate_source_against_manifest(target, manifest_path)
             if not errors:
                 log_success(logger, "Source note is already current: %s", target)
-                return StageResult(target, "unchanged", {"validated": True})
+                return StageResult(target, "unchanged", {
+                    "validated": True, "transcript_source": _transcript_source(manifest),
+                })
             if dry_run:
                 return StageResult(
                     target,
@@ -140,7 +143,7 @@ def build_source(
     transcript_errors = validate_transcript(
         render_transcript(segments, segment_breaks=manifest.is_transcribed),
         segments,
-        manifest.video.duration_seconds,
+        caption_tail_reference(manifest),
     )
     if transcript_errors:
         raise ValueError("source validation failed: " + "; ".join(transcript_errors))
@@ -304,6 +307,12 @@ def build_summary(
     if source_errors:
         raise ValueError("source validation failed: " + "; ".join(source_errors))
     video = _video_from_source(source_path)
+    source_text = source_path.read_text(encoding="utf-8")
+    transcript_source = (
+        "speech_recognition"
+        if split_note(source_text)[0].get("transcriptSource") == SPEECH_RECOGNITION
+        else "captions"
+    )
     profile = provider.profile
     prompt = profile.prompt
     target = _summary_target(
@@ -364,6 +373,7 @@ def build_summary(
                             "template_id": profile.template.resource_id,
                             "template_version": profile.template.version,
                             "template_sha256": profile.template.sha256,
+                            "transcript_source": transcript_source,
                         },
                     )
                 raise FileExistsError(f"summary collision: {target}")
@@ -376,13 +386,7 @@ def build_summary(
                 )
             elif resources_changed:
                 logger.info("Summary generation resources changed; updating %s", target)
-    source_text = source_path.read_text(encoding="utf-8")
     transcript = transcript_from_source(source_text)
-    transcript_source = (
-        "speech_recognition"
-        if split_note(source_text)[0].get("transcriptSource") == SPEECH_RECOGNITION
-        else "captions"
-    )
     input_hash = hashlib.sha256(transcript.encode("utf-8")).hexdigest()
     request = SummaryRequest(
         video=video,

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from youtube_note_pipeline.config import AudioTranscription, user_cache_root
-from youtube_note_pipeline.io import sha256_bytes, sha256_file
+from youtube_note_pipeline.io import sha256_file
 from youtube_note_pipeline.models import AudioDownload, TranscriptionProvenance
 
 logger = logging.getLogger(__name__)
@@ -53,8 +53,17 @@ def find_executable(executable: str) -> str | None:
 
 
 def resolved_language(options: AudioTranscription, info: dict[str, Any]) -> str | None:
+    """The --language passed to the transcriber; None leaves it to the profile.
+
+    Only local (Whisper) profiles take --language, as a base code such as ja or en;
+    a cloud profile's locale is part of the profile and is never overridden here.
+    """
+    if options.mode != "local":
+        return None
     language = options.language or info.get("language") or info.get("original_language")
-    return str(language) if language else None
+    if not language:
+        return None
+    return str(language).replace("_", "-").split("-")[0].lower() or None
 
 
 def check_before_download(
@@ -131,12 +140,11 @@ def download_audio(info: dict[str, Any], directory: Path) -> tuple[Path, AudioDo
     if not filepath or not Path(filepath).is_file():
         raise TranscriptionError("yt-dlp did not save the audio stream")
     path = Path(filepath)
-    data = path.read_bytes()
     audio = AudioDownload(
         format_id=str(result.get("format_id")) if result.get("format_id") else None,
         ext=path.suffix.removeprefix(".") or str(result.get("ext") or ""),
-        sha256=sha256_bytes(data),
-        bytes=len(data),
+        sha256=sha256_file(path),
+        bytes=path.stat().st_size,
     )
     (directory / _AUDIO_RECORD).write_text(
         json.dumps({"filename": path.name, "audio": audio.model_dump()}, indent=2) + "\n",
@@ -241,21 +249,27 @@ def run_transcriber(
         arguments += ["--language", language]
     if options.config:
         arguments += ["--config", options.config]
-    plan = _invoke([*arguments, "--dry-run"], directory).get("plan") or {}
-    if plan.get("mode") != options.mode or plan.get("profile") != options.profile:
-        raise TranscriptionError(
-            f"tkn-audio-transcriber planned {plan.get('profile')!r} instead of "
-            f"audio_transcription.profile {options.profile!r}"
-        )
-    if plan.get("cloud_upload_approval_required") and not allow_cloud_upload:
-        raise TranscriptionError(
-            f"{options.profile} uploads audio to a cloud service; approve this run with "
-            "--allow-cloud-upload"
-        )
-    if options.mode == "cloud":
-        arguments.append("--allow-cloud-upload")
-    logger.info("Transcribing audio with %s (%s)", TRANSCRIBER_TOOL, options.profile)
-    result = _invoke(arguments, directory)
+    result = _invoke([*arguments, "--dry-run"], directory)
+    if result.get("status") == "unchanged":
+        # Its valid outputs of an earlier run (before the capture was saved) are reused;
+        # the manifest check below still confirms the profile.
+        logger.info("Reusing the completed tkn-audio-transcriber result")
+    else:
+        plan = result.get("plan") or {}
+        if plan.get("mode") != options.mode or plan.get("profile") != options.profile:
+            raise TranscriptionError(
+                f"tkn-audio-transcriber planned {plan.get('profile')!r} instead of "
+                f"audio_transcription.profile {options.profile!r}"
+            )
+        if plan.get("cloud_upload_approval_required") and not allow_cloud_upload:
+            raise TranscriptionError(
+                f"{options.profile} uploads audio to a cloud service; approve this run with "
+                "--allow-cloud-upload"
+            )
+        if options.mode == "cloud":
+            arguments.append("--allow-cloud-upload")
+        logger.info("Transcribing audio with %s (%s)", TRANSCRIBER_TOOL, options.profile)
+        result = _invoke(arguments, directory)
     outputs = result.get("outputs") or {}
     segments = _read_output(outputs, "jsonl")
     manifest_bytes = _read_output(outputs, "manifest")
@@ -287,10 +301,15 @@ def transcribe(
     segments, manifest_bytes, manifest = run_transcriber(
         executable, audio_path, directory, options, language, allow_cloud_upload,
     )
-    settings: dict[str, Any] = manifest.get("settings") or {}
-    model: dict[str, Any] = manifest.get("model") or {}
-    if not isinstance(settings, dict) or not isinstance(model, dict):
-        raise TranscriptionError("the transcriber manifest has invalid settings or model")
+    sections = {
+        name: manifest.get(name) or {}
+        for name in ("settings", "model", "provenance", "decoded_audio")
+    }
+    if any(not isinstance(value, dict) for value in sections.values()):
+        raise TranscriptionError("the transcriber manifest has invalid sections")
+    settings, model, recorded, decoded = sections.values()
+    effective = language or settings.get("language") or recorded.get("locale")
+    duration = decoded.get("duration_seconds")
     provenance = TranscriptionProvenance(
         tool=str(manifest.get("tool") or TRANSCRIBER_TOOL),
         tool_version=str(manifest["tool_version"]) if manifest.get("tool_version") else None,
@@ -298,7 +317,9 @@ def transcribe(
         mode=options.mode,  # type: ignore[arg-type]
         provider=str(manifest["provider"]) if manifest.get("provider") else None,
         model=str(model["requested"]) if model.get("requested") else None,
-        language=language or (str(settings["language"]) if settings.get("language") else None),
+        requested_language=language,
+        language=str(effective) if effective else None,
+        audio_duration_seconds=float(duration) if isinstance(duration, int | float) else None,
         audio=audio,
     )
     return TranscriptionResult(

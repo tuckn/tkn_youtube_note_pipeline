@@ -309,7 +309,9 @@ tkn-youtube-note ingest "<video-url>" --transcribe-audio
 - `cloud/NAME` のプロファイル（Azure Speech など）は、音声を外部のサービスへ送ります。実行のたびに `--allow-cloud-upload` を付けたときだけ進み、付けなければ音声をダウンロードする前に止めます。この承認は設定ファイルに書けません。
 - 文字起こしノートの Frontmatter には `transcriptSource: speech-recognition` と、使ったツール・版・プロファイル・モデル（`transcriber`）が入り、本文の先頭に、音声認識から作ったことと、聞き取りの誤りがありうることの注記が入ります。取得データの `manifest.json` にも記録します（[取得データの構造](#取得データの構造)）。
 - 要約を作るとき、生成AIには、本文が音声認識から作ったもので、数字・固有名詞などに聞き取りの誤りがありうることを伝えます。それでも、誤った数字や名前が要約に入ることがあります。重要な値は元の動画で確かめてください。
-- 同じ動画をもう一度 `ingest` しても、同じプロファイル・言語の音声認識の取得データがあれば、音声を取り直さずに使います。`--refresh` を付けたときだけ、音声を取り直して文字起こしし直します。`--force` はノートの置き換えだけで、文字起こしはし直しません。
+- 同じ動画をもう一度 `ingest` しても、同じプロファイル・言語の音声認識の取得データがあれば、音声を取り直さずに使います。`--refresh` を付けたときだけ、音声を取り直して新しい取得データを作ります。ただし、音声とプロファイルの設定が前と同じなら、tkn-audio-transcriber が自分の完了済みの結果を使うことがあります（同じ入力からは同じ結果になるため）。`--force` はノートの置き換えだけで、文字起こしはし直しません。
+- 音声の言語は、`local/NAME` のプロファイルでは `audio_transcription.language`、なければ動画情報の言語を `--language` で渡します（`en-US` は `en` のように、言語の部分だけにします）。どちらもなければ、プロファイルの言語を使います。`cloud/NAME` のプロファイルには言語を渡さず、プロファイルの `locale` を使います（tkn-audio-transcriber では `--language` はローカル専用のため）。
+- 音声認識の結果は、最後の発話から動画の終わりまでが長くても（無音や音楽）、欠落とは見なしません。代わりに、認識した音声の長さが動画の長さより120秒以上短いときに、取得データの検証で止めます。
 - ダウンロードした音声と tkn-audio-transcriber の出力は `~/.cache/youtube_note_pipeline/audio/<video-id>/` に置き、取得データを保存した後に消します。失敗したときは残し、次の実行で、ダウンロード済みの音声と tkn-audio-transcriber の途中の記録を使います。
 - 音声のダウンロードは字幕よりずっと重い通信です。続けて何本も処理しないでください（[YouTube の取得制限](#youtube-の取得制限http-429)）。
 
@@ -538,7 +540,7 @@ generation:
 | `audio_transcription.executable`        | tkn-audio-transcriber の実行ファイル。コマンド名なら PATH から探し、パスなら設定ファイルのフォルダを基準にする |
 | `audio_transcription.config`            | tkn-audio-transcriber に `--config` で渡す設定ファイル。`null` は tkn-audio-transcriber のユーザー設定だけ |
 | `audio_transcription.profile`           | tkn-audio-transcriber のプロファイル。`local/NAME` か `cloud/NAME` で必ず書く。`cloud/` は実行ごとに `--allow-cloud-upload` が要る |
-| `audio_transcription.language`          | 音声の言語（`ja` など）。`null` は動画情報の言語 |
+| `audio_transcription.language`          | 音声の言語（`ja` など）。`local/NAME` のときだけ使う。`null` は動画情報の言語、それもなければプロファイルの言語。`cloud/NAME` はプロファイルの `locale` を使う |
 | `audio_transcription.max_duration_seconds` | 音声認識する動画の長さの上限（秒）。超える動画と、長さの分からない動画は音声をダウンロードしない |
 | `genai_profiles.<name>`                 | 生成AIの接続先（次節）                                                                               |
 | `generation.default_profile`            | 既定で使う生成プロファイル                                                                           |

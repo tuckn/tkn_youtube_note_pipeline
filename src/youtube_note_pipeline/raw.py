@@ -217,7 +217,7 @@ def _previous_transcription(
             and manifest.is_transcribed
             and record is not None
             and record.profile == profile
-            and record.language == language
+            and record.requested_language == language
             and not validate_manifest(path)
         ):
             return manifest, path
@@ -241,6 +241,9 @@ def _acquire_transcription(
         raw_root / video_id, options.profile, language,
     )
     directory = audio_transcription.work_directory(video_id)
+    if refresh:
+        # --refresh downloads the audio again instead of reusing a failed run's files.
+        _remove_work_directory(directory)
     if previous is not None:
         manifest, path = previous
         assert manifest.caption is not None and manifest.transcription is not None
@@ -268,8 +271,17 @@ def _acquire_transcription(
         thumbnail_url=thumbnail_url, transcription=record,
     )
     # The capture keeps the segments and the transcriber manifest; the audio is not kept.
-    shutil.rmtree(directory, ignore_errors=True)
+    _remove_work_directory(directory)
     return manifest_path
+
+
+def _remove_work_directory(directory: Path) -> None:
+    try:
+        shutil.rmtree(directory)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        logger.warning("Could not remove the audio work folder %s: %s", directory, exc)
 
 
 def acquire(

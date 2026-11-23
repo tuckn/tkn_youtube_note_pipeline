@@ -50,7 +50,12 @@ class TranscriptionProvenance(StrictModel):
     mode: Literal["local", "cloud"]
     provider: str | None = None
     model: str | None = None
+    # The --language passed to the transcriber (None: the profile's own); captures
+    # are reused only when it matches. language is what the transcriber used.
+    requested_language: str | None = None
     language: str | None = None
+    # The length of the recognized audio, to check that it covers the whole video.
+    audio_duration_seconds: float | None = None
     audio: AudioDownload
 
     def description(self) -> str:

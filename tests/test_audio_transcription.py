@@ -101,7 +101,7 @@ def transcriber(monkeypatch, tmp_path):
     executable.write_bytes(b"")
     state = SimpleNamespace(
         calls=[], executable=executable, returncode=0, error=None, segments=SEGMENTS,
-        planned_profile=None, recorded_profile=None,
+        planned_profile=None, recorded_profile=None, unchanged=False, audio_duration=12.0,
     )
 
     def run(arguments, cwd, stdout, env, check):
@@ -116,7 +116,11 @@ def transcriber(monkeypatch, tmp_path):
         if state.returncode:
             payload = {"status": "failed", "error": {"type": "X", "message": state.error}}
             return SimpleNamespace(returncode=state.returncode, stdout=json.dumps(payload).encode())
-        if "--dry-run" in arguments:
+        if mode == "cloud" and "--language" in arguments:
+            # tkn-audio-transcriber 0.18.0: --language is a local-only option.
+            payload = {"status": "failed", "error": {"message": "language is a local-only option"}}
+            return SimpleNamespace(returncode=2, stdout=json.dumps(payload).encode())
+        if "--dry-run" in arguments and not state.unchanged:
             payload = {"status": "planned", "outputs": outputs, "plan": {
                 "mode": mode, "profile": state.planned_profile or profile,
                 "cloud_upload_approval_required": mode == "cloud",
@@ -128,13 +132,21 @@ def transcriber(monkeypatch, tmp_path):
             "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in state.segments),
             encoding="utf-8",
         )
+        recorded = {"mode": mode, "profile": state.recorded_profile or profile}
+        settings = {}
+        if mode == "cloud":
+            recorded["locale"] = "ja-JP"
+        else:
+            language = arguments.index("--language") + 1 if "--language" in arguments else None
+            settings["language"] = arguments[language] if language else "ja"
         Path(outputs["manifest"]).write_text(json.dumps({
             "schema_version": 4, "tool": "tkn-audio-transcriber", "tool_version": "0.18.0",
-            "provider": "faster-whisper",
-            "provenance": {"mode": mode, "profile": state.recorded_profile or profile},
-            "model": {"requested": "large-v3"}, "settings": {"language": "ja"},
+            "provider": "faster-whisper", "provenance": recorded,
+            "model": {"requested": "large-v3"}, "settings": settings,
+            "decoded_audio": {"duration_seconds": state.audio_duration},
         }), encoding="utf-8")
-        payload = {"status": "created", "segment_count": len(state.segments), "outputs": outputs}
+        status = "unchanged" if state.unchanged else "created"
+        payload = {"status": status, "segment_count": len(state.segments), "outputs": outputs}
         return SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode("utf-8"))
 
     monkeypatch.setattr(audio_transcription.subprocess, "run", run)
@@ -169,7 +181,8 @@ def test_video_without_captions_is_transcribed_into_a_valid_capture(
     }
     assert manifest["transcription"] == {
         "tool": "tkn-audio-transcriber", "tool_version": "0.18.0", "profile": "local/gpu-quality",
-        "mode": "local", "provider": "faster-whisper", "model": "large-v3", "language": "ja",
+        "mode": "local", "provider": "faster-whisper", "model": "large-v3",
+        "requested_language": "ja", "language": "ja", "audio_duration_seconds": 12.0,
         "audio": {"format_id": "140", "ext": "m4a", "sha256": "a" * 64, "bytes": 5},
     }
     assert validate_manifest(manifest_path) == []
@@ -208,7 +221,9 @@ def test_transcribed_source_and_summary_record_speech_recognition(
     assert "4.91%" in body
     assert validate_source(source.path) == []
     assert validate_source_against_manifest(source.path, manifest_path) == []
-    assert build_source(manifest_path, tmp_path / "source").status == "unchanged"
+    again = build_source(manifest_path, tmp_path / "source")
+    assert again.status == "unchanged"
+    assert again.details["transcript_source"] == "speech_recognition"
 
     requests = []
 
@@ -219,6 +234,9 @@ def test_transcribed_source_and_summary_record_speech_recognition(
 
     summary = build_summary(source.path, tmp_path / "summary", RecordingProvider())
     assert summary.details["transcript_source"] == "speech_recognition"
+    reused = build_summary(source.path, tmp_path / "summary", RecordingProvider())
+    assert reused.status == "unchanged"
+    assert reused.details["transcript_source"] == "speech_recognition"
     assert requests[0].transcript_source == "speech_recognition"
     prompt = render_summary_prompt(RecordingProvider().profile.prompt, requests[0])
     assert "TRANSCRIPT_SOURCE: speech recognition" in prompt
@@ -292,9 +310,14 @@ def test_cloud_profile_needs_approval_for_each_run(tmp_path, youtube, transcribe
     ))
     assert manifest["status"] == "success"
     assert manifest["transcription"]["mode"] == "cloud"
+    assert manifest["transcription"]["language"] == "ja-JP"
+    assert manifest["transcription"]["requested_language"] is None
+    assert manifest["caption"]["language"] == "ja-JP"
     dry_run, real = transcriber.calls
     assert "--allow-cloud-upload" not in dry_run.arguments
     assert "--allow-cloud-upload" in real.arguments
+    # The cloud profile's locale decides the language; --language would be rejected.
+    assert "--language" not in real.arguments
 
 
 @pytest.mark.parametrize("field", ["planned_profile", "recorded_profile"])
@@ -575,3 +598,79 @@ def test_transcription_switches_are_exclusive_and_only_on_acquiring_commands():
         parser.parse_args(["ingest", URL, "--transcribe-audio", "--no-transcribe-audio"])
     with pytest.raises(SystemExit):
         parser.parse_args(["build-source", "manifest.json", "--transcribe-audio"])
+
+
+def test_local_language_is_a_whisper_code_and_reuse_matches_the_request(
+    tmp_path, youtube, transcriber,
+):
+    youtube.info["language"] = "en-US"
+    manifest = read(acquire(URL, tmp_path / "raw", [], transcription=options(transcriber)))
+    real = transcriber.calls[-1].arguments
+    assert real[real.index("--language") + 1] == "en"
+    assert manifest["transcription"]["requested_language"] == "en"
+
+    # Without any language the profile decides; the request (None) still finds the capture.
+    youtube.info["language"] = None
+    first = acquire(URL, tmp_path / "other", [], transcription=options(transcriber))
+    assert "--language" not in transcriber.calls[-1].arguments
+    assert read(first)["transcription"]["language"] == "ja"
+    calls = len(transcriber.calls)
+    assert acquire(URL, tmp_path / "other", [], transcription=options(transcriber)) == first
+    assert len(transcriber.calls) == calls
+
+
+def test_completed_transcriber_result_is_reused_after_an_interruption(
+    tmp_path, youtube, transcriber,
+):
+    transcriber.unchanged = True
+    manifest = read(acquire(URL, tmp_path / "raw", [], transcription=options(transcriber)))
+    assert manifest["status"] == "success"
+    assert len(transcriber.calls) == 1
+    assert "--dry-run" in transcriber.calls[0].arguments
+
+
+def test_refresh_discards_audio_left_by_a_failed_run(tmp_path, youtube, transcriber):
+    transcriber.returncode, transcriber.error = 2, "failed"
+    acquire(URL, tmp_path / "raw", [], transcription=options(transcriber))
+    stale = tmp_path / "cache" / "audio" / "TESTVID0001" / "stale.part"
+    stale.write_bytes(b"x")
+    acquire(URL, tmp_path / "raw", [], refresh=True, transcription=options(transcriber))
+    assert not stale.exists()
+    assert len(youtube.audio_calls) == 2
+
+
+def test_speech_recognition_is_checked_against_the_audio_length(
+    tmp_path, youtube, transcriber,
+):
+    # Long silence or music after the last speech is not missing captions.
+    youtube.info["duration"] = 400.0
+    transcriber.audio_duration = 400.0
+    manifest_path = acquire(URL, tmp_path / "raw", [], transcription=options(transcriber))
+    source = build_source(manifest_path, tmp_path / "source")
+    assert validate_source_against_manifest(source.path, manifest_path) == []
+
+    transcriber.audio_duration = 100.0
+    short = acquire(URL, tmp_path / "raw", [], refresh=True, transcription=options(transcriber))
+    assert "transcribed audio ends too far before video end (gap=300.0s)" in (
+        validate_manifest(short)
+    )
+
+
+def test_source_transcriber_must_match_the_capture(tmp_path, youtube, transcriber):
+    manifest_path = acquire(URL, tmp_path / "raw", [], transcription=options(transcriber))
+    source = build_source(manifest_path, tmp_path / "source").path
+    text = source.read_text(encoding="utf-8").replace("local/gpu-quality", "local/cpu-fast")
+    source.write_text(text, encoding="utf-8")
+    assert "source transcriber does not match the manifest transcription" in (
+        validate_source_against_manifest(source, manifest_path)
+    )
+
+
+def test_overlapping_recognized_segments_keep_timestamps_in_order():
+    segments = [
+        TranscriptSegment(start_ms=0, end_ms=30000, text="い" * 300),
+        TranscriptSegment(start_ms=20000, end_ms=25000, text="次の発言"),
+    ]
+    starts = [item.start_ms for item in group_segments(segments, segment_breaks=True)]
+    assert starts == sorted(starts)
+    assert max(starts) == 20000

@@ -237,11 +237,19 @@ def group_segments(
 ) -> list[TranscriptSegment]:
     grouped: list[TranscriptSegment] = []
     current: TranscriptSegment | None = None
-    sentences = (
-        chunk
-        for sentence in _sentences(segments, segment_breaks)
-        for chunk in _split_long_segment(sentence)
-    )
+    whole = _sentences(segments, segment_breaks)
+    sentences: list[TranscriptSegment] = []
+    for index, sentence in enumerate(whole):
+        chunks = _split_long_segment(sentence)
+        if segment_breaks and index + 1 < len(whole):
+            # Recognized segments can overlap; estimated chunk times must not pass the
+            # next measured start, so timestamps never go backwards.
+            limit = max(sentence.start_ms, whole[index + 1].start_ms)
+            chunks = [
+                chunk.model_copy(update={"start_ms": min(chunk.start_ms, limit)})
+                for chunk in chunks
+            ]
+        sentences.extend(chunks)
     for sentence in sentences:
         if current:
             candidate = _join(current.text, sentence.text)

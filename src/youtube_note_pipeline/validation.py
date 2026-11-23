@@ -155,6 +155,19 @@ def _validate_frontmatter_order(text: str, expected: list[str], kind: str) -> li
     return errors
 
 
+# The longest silence or music after the last recognized speech that still counts as covered.
+MAX_TAIL_GAP_SECONDS = 120
+
+
+def caption_tail_reference(manifest: RawCaptureManifest) -> float | None:
+    """The video length that the last caption is checked against.
+
+    Speech recognition can end long before the video ends (silence, music) although the
+    whole audio was recognized; its coverage is checked on the audio length instead.
+    """
+    return None if manifest.is_transcribed else manifest.video.duration_seconds
+
+
 def validate_manifest(path: Path) -> list[str]:
     errors: list[str] = []
     try:
@@ -181,6 +194,16 @@ def validate_manifest(path: Path) -> list[str]:
         for name in ("transcription_segments", "transcription_manifest"):
             if manifest.status == "success" and name not in manifest.artifacts:
                 errors.append(f"speech recognition capture is missing the {name} artifact")
+        record = manifest.transcription
+        video_duration = manifest.video.duration_seconds
+        if (
+            record is not None
+            and record.audio_duration_seconds is not None
+            and video_duration is not None
+            and video_duration - record.audio_duration_seconds > MAX_TAIL_GAP_SECONDS
+        ):
+            gap = video_duration - record.audio_duration_seconds
+            errors.append(f"transcribed audio ends too far before video end (gap={gap:.1f}s)")
     if manifest.status == "success":
         if not manifest.caption or "captions" not in manifest.artifacts:
             errors.append("successful manifest must contain a caption artifact")
@@ -264,7 +287,13 @@ def validate_source_against_manifest(source: Path, manifest_path: Path) -> list[
         caption = manifest.artifacts["captions"]
         expected = parse_json3((manifest_path.parent / caption.filename).read_bytes())
         transcript = transcript_from_source(source.read_text(encoding="utf-8"))
-        errors.extend(validate_transcript(transcript, expected, manifest.video.duration_seconds))
+        if manifest.transcription is not None and (
+            metadata.get("transcriber") != manifest.transcription.description()
+        ):
+            errors.append("source transcriber does not match the manifest transcription")
+        errors.extend(
+            validate_transcript(transcript, expected, caption_tail_reference(manifest))
+        )
     except (OSError, UnicodeError, KeyError, ValueError) as exc:
         errors.append(str(exc))
     return errors
