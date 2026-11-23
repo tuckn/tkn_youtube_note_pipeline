@@ -39,6 +39,8 @@ class AudioDownload(StrictModel):
     ext: str
     sha256: str
     bytes: int
+    # The audio track's language as yt-dlp reports it; it can differ from the metadata.
+    language: str | None = None
 
 
 class TranscriptionProvenance(StrictModel):

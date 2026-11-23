@@ -150,7 +150,10 @@ def transcript_hash(segments: list[TranscriptSegment]) -> str:
 
 
 def _join(left: str, right: str) -> str:
-    separator = " " if re.search(r"[A-Za-z0-9]$", left) and re.match(r"[A-Za-z0-9]", right) else ""
+    # Joining separate sentences keeps them apart: "2." + "3 more" is not "2.3 more".
+    separator = (
+        " " if re.search(r"[A-Za-z0-9.!?]$", left) and re.match(r"[A-Za-z0-9]", right) else ""
+    )
     return f"{left}{separator}{right}"
 
 

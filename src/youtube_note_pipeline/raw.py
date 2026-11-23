@@ -30,6 +30,8 @@ VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 NO_CAPTION_ERROR = "No allowed complete caption track was available"
 TRANSCRIPTION_SEGMENTS = "transcription.jsonl"
 TRANSCRIPTION_MANIFEST = "transcription.manifest.json"
+# YouTube reports whole seconds; a larger change means the video was edited.
+VIDEO_LENGTH_TOLERANCE_SECONDS = 1
 
 
 def _youtube_dl_options() -> dict[str, Any]:
@@ -200,32 +202,39 @@ def _download_caption(ydl: Any, info: dict[str, Any], track: dict[str, Any]) -> 
 
 def _previous_transcription(
     video_root: Path,
-    profile: str,
-    language: str | None,
+    options: AudioTranscription,
+    info: dict[str, Any],
     settings: dict[str, Any],
-    video_duration: float | None,
 ) -> tuple[RawCaptureManifest, Path] | None:
     """The newest valid speech recognition capture made with the same settings."""
-    from youtube_note_pipeline.audio_transcription import coverage_error
+    from youtube_note_pipeline.audio_transcription import coverage_error, resolved_language
     from youtube_note_pipeline.validation import validate_manifest
 
     if not video_root.is_dir():
         return None
+    duration = float(info["duration"]) if info.get("duration") is not None else None
     for path in sorted(video_root.glob("*/manifest.json"), reverse=True):
         try:
             manifest = RawCaptureManifest.model_validate_json(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, ValueError):
             continue
         record = manifest.transcription
+        if not (manifest.status == "success" and manifest.is_transcribed and record):
+            continue
+        previous_duration = manifest.video.duration_seconds
         if (
-            manifest.status == "success"
-            and manifest.is_transcribed
-            and record is not None
-            and record.profile == profile
-            and record.requested_language == language
+            record.profile == options.profile
+            # The same audio track would be downloaded again, so its language decides.
+            and record.requested_language == resolved_language(
+                options, info, record.audio.language,
+            )
             and record.recognition_settings == settings
-            # The current video must still be covered, not only the one captured then.
-            and coverage_error(video_duration, record.audio_duration_seconds) is None
+            # A video edited to another length (same ID) needs a new transcription.
+            and not (
+                duration is not None and previous_duration is not None
+                and abs(duration - previous_duration) > VIDEO_LENGTH_TOLERANCE_SECONDS
+            )
+            and coverage_error(duration, record.audio_duration_seconds) is None
             and not validate_manifest(path)
         ):
             return manifest, path
@@ -244,17 +253,11 @@ def _acquire_transcription(
     from youtube_note_pipeline import audio_transcription
 
     video_id = str(info["id"])
-    language = audio_transcription.resolved_language(options, info)
     directory = audio_transcription.work_directory(video_id)
-    if refresh:
-        # --refresh downloads the audio again instead of reusing a failed run's files.
-        _remove_work_directory(directory)
     executable = audio_transcription.require_executable(options)
-    settings = audio_transcription.recognition_settings(executable, options, directory, language)
-    duration = info.get("duration")
+    settings = audio_transcription.recognition_settings(executable, options, directory)
     previous = None if refresh else _previous_transcription(
-        raw_root / video_id, options.profile, language, settings,
-        float(duration) if duration is not None else None,
+        raw_root / video_id, options, info, settings,
     )
     if previous is not None:
         manifest, path = previous
@@ -268,6 +271,11 @@ def _acquire_transcription(
             (path.parent / TRANSCRIPTION_MANIFEST).read_bytes(),
         )
     else:
+        # Every refusal comes before a failed run's audio is discarded or replaced.
+        audio_transcription.check_before_download(options, info, allow_cloud_upload)
+        if refresh:
+            # --refresh downloads the audio again instead of reusing a failed run's files.
+            _remove_work_directory(directory, required=True)
         result = audio_transcription.transcribe(
             info, options, allow_cloud_upload, directory, executable, settings,
         )
@@ -289,12 +297,16 @@ def _acquire_transcription(
     return manifest_path
 
 
-def _remove_work_directory(directory: Path) -> None:
+def _remove_work_directory(directory: Path, required: bool = False) -> None:
     try:
         shutil.rmtree(directory)
     except FileNotFoundError:
         pass
     except OSError as exc:
+        if required:
+            raise RuntimeError(
+                f"cannot remove the audio work folder {directory} for --refresh: {exc}"
+            ) from exc
         logger.warning("Could not remove the audio work folder %s: %s", directory, exc)
 
 

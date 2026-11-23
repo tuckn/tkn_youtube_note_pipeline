@@ -51,6 +51,7 @@ def youtube(monkeypatch, tmp_path):
             self.info = info
             self.caption_downloads = 0
             self.download_error = None
+            self.audio_language = None
 
         def __enter__(self):
             return self
@@ -86,7 +87,10 @@ def youtube(monkeypatch, tmp_path):
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / "audio.m4a"
         path.write_bytes(b"audio")
-        return path, AudioDownload(format_id="140", ext="m4a", sha256="a" * 64, bytes=5)
+        return path, AudioDownload(
+            format_id="140", ext="m4a", sha256="a" * 64, bytes=5,
+            language=extractor.audio_language,
+        )
 
     monkeypatch.setattr(audio_transcription, "download_audio", fake_download)
     extractor.audio_calls = audio_calls
@@ -103,6 +107,7 @@ def transcriber(monkeypatch, tmp_path):
         calls=[], executable=executable, returncode=0, error=None, segments=SEGMENTS,
         planned_profile=None, recorded_profile=None, unchanged=False, audio_duration=12.0,
         config_calls=[], locale="ja-JP", config_error=None,
+        endpoint="https://example.cognitiveservices.azure.com/",
     )
 
     def config_list(arguments, cwd):
@@ -115,7 +120,8 @@ def transcriber(monkeypatch, tmp_path):
         values = {"provider": "faster-whisper", "model": "large-v3", "language": "ja",
                   "device": "cuda", "output_dir": str(cwd)}
         if mode == "cloud":
-            values = {"provider": "azure-speech-fast", "azure_speech_locale": state.locale}
+            values = {"provider": "azure-speech-fast", "azure_speech_locale": state.locale,
+                      "azure_speech_endpoint": state.endpoint}
         payload = {"active_mode": mode, "active_profile": name,
                    "values": {key: {"value": value, "source": "test"}
                               for key, value in values.items()}}
@@ -207,7 +213,8 @@ def test_video_without_captions_is_transcribed_into_a_valid_capture(
         # Only settings that change the text; device and folders are left out.
         "recognition_settings": {"provider": "faster-whisper", "model": "large-v3",
                                  "language": "ja"},
-        "audio": {"format_id": "140", "ext": "m4a", "sha256": "a" * 64, "bytes": 5},
+        "audio": {"format_id": "140", "ext": "m4a", "sha256": "a" * 64, "bytes": 5,
+                  "language": None},
     }
     assert validate_manifest(manifest_path) == []
     captions = parse_json3((manifest_path.parent / "captions.ja.json3").read_bytes())
@@ -747,3 +754,83 @@ def test_decimal_point_needs_segments_without_a_pause():
         "Set the dial to 2.", "3 more adjustments.",
     ]
     assert [item.start_ms for item in group_segments(segments)] == [0, 120000]
+
+
+def test_downloaded_audio_track_language_wins_over_the_metadata(
+    tmp_path, youtube, transcriber,
+):
+    # Metadata can describe a dubbed track; the downloaded original is Japanese.
+    youtube.info["language"] = "en"
+    youtube.audio_language = "ja"
+    first = acquire(URL, tmp_path / "raw", [], transcription=options(transcriber))
+    real = transcriber.calls[-1].arguments
+    assert real[real.index("--language") + 1] == "ja"
+    assert read(first)["transcription"]["requested_language"] == "ja"
+    # The same track's language finds the capture again.
+    assert acquire(URL, tmp_path / "raw", [], transcription=options(transcriber)) == first
+    assert len(transcriber.calls) == 2
+
+
+def test_edited_video_length_is_transcribed_again(tmp_path, youtube, transcriber):
+    first = acquire(URL, tmp_path / "raw", [], transcription=options(transcriber))
+    youtube.info["duration"] = 8.0
+    transcriber.audio_duration = 8.0
+    edited = acquire(URL, tmp_path / "raw", [], transcription=options(transcriber))
+    assert edited != first
+    assert read(edited)["transcription"]["audio_duration_seconds"] == 8.0
+    assert len(youtube.audio_calls) == 2
+
+
+def test_another_azure_resource_is_not_hidden_by_an_old_capture(
+    tmp_path, youtube, transcriber,
+):
+    cloud = options(transcriber, profile="cloud/azure-ja")
+    acquire(URL, tmp_path / "raw", [], transcription=cloud, allow_cloud_upload=True)
+    transcriber.endpoint = "https://other.cognitiveservices.azure.com/"
+    acquire(URL, tmp_path / "raw", [], transcription=cloud, allow_cloud_upload=True)
+    assert len(transcriber.calls) == 4
+
+
+def test_refresh_keeps_resumable_audio_until_the_run_can_proceed(
+    tmp_path, youtube, transcriber,
+):
+    cloud = options(transcriber, profile="cloud/azure-ja")
+    transcriber.returncode, transcriber.error = 2, "failed"
+    acquire(URL, tmp_path / "raw", [], transcription=cloud, allow_cloud_upload=True)
+    audio = tmp_path / "cache" / "audio" / "TESTVID0001" / "audio.m4a"
+    assert audio.is_file()
+    transcriber.returncode = 0
+    manifest = read(acquire(URL, tmp_path / "raw", [], refresh=True, transcription=cloud))
+    assert "--allow-cloud-upload" in manifest["error"]
+    assert audio.is_file()
+
+
+def test_refresh_stops_when_old_audio_cannot_be_removed(
+    tmp_path, youtube, transcriber, monkeypatch,
+):
+    transcriber.returncode, transcriber.error = 2, "failed"
+    acquire(URL, tmp_path / "raw", [], transcription=options(transcriber))
+    transcriber.returncode = 0
+
+    def locked(path, *args, **kwargs):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr("youtube_note_pipeline.raw.shutil.rmtree", locked)
+    manifest = read(acquire(URL, tmp_path / "raw", [], refresh=True,
+                            transcription=options(transcriber)))
+    assert manifest["status"] == "failure"
+    assert "cannot remove the audio work folder" in manifest["error"]
+    assert len(youtube.audio_calls) == 1
+
+
+def test_sentences_joined_into_a_paragraph_keep_a_space_after_a_period():
+    segments = [
+        TranscriptSegment(start_ms=0, end_ms=2000, text="Set the dial to 2."),
+        TranscriptSegment(start_ms=7000, end_ms=9000, text="3 more adjustments."),
+        TranscriptSegment(start_ms=9000, end_ms=10000, text="次です。"),
+        TranscriptSegment(start_ms=10000, end_ms=11000, text="続きです。"),
+    ]
+    for breaks in (False, True):
+        assert [item.text for item in group_segments(segments, segment_breaks=breaks)] == [
+            "Set the dial to 2. 3 more adjustments.次です。続きです。",
+        ]

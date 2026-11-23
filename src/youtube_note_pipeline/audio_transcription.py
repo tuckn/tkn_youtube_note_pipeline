@@ -31,7 +31,8 @@ MAX_AUDIO_GAP_SECONDS = 120
 # tkn-audio-transcriber settings (config list values) that change the recognized text.
 _RECOGNITION_SETTINGS = (
     "provider", "model", "language", "beam_size", "compute_type", "chunk_seconds",
-    "azure_speech_api_version", "azure_speech_locale", "azure_speech_diarization_enabled",
+    "azure_speech_api_version", "azure_speech_endpoint", "azure_speech_region",
+    "azure_speech_locale", "azure_speech_diarization_enabled",
     "azure_speech_max_speakers", "azure_speech_phrases", "azure_speech_phrase_files",
     "azure_speech_profanity_filter_mode",
 )
@@ -61,15 +62,22 @@ def find_executable(executable: str) -> str | None:
     return shutil.which(executable)
 
 
-def resolved_language(options: AudioTranscription, info: dict[str, Any]) -> str | None:
+def resolved_language(
+    options: AudioTranscription, info: dict[str, Any], audio_language: str | None = None,
+) -> str | None:
     """The --language passed to the transcriber; None leaves it to the profile.
 
     Only local (Whisper) profiles take --language, as a base code such as ja or en;
     a cloud profile's locale is part of the profile and is never overridden here.
+    The downloaded audio track's own language wins over the video metadata, which can
+    describe another (dubbed) track.
     """
     if options.mode != "local":
         return None
-    language = options.language or info.get("language") or info.get("original_language")
+    language = (
+        options.language or audio_language
+        or info.get("language") or info.get("original_language")
+    )
     if not language:
         return None
     return str(language).replace("_", "-").split("-")[0].lower() or None
@@ -86,12 +94,13 @@ def require_executable(options: AudioTranscription) -> str:
 
 
 def recognition_settings(
-    executable: str, options: AudioTranscription, directory: Path, language: str | None,
+    executable: str, options: AudioTranscription, directory: Path,
 ) -> dict[str, Any]:
     """The profile's settings that change the recognized text, read without any audio.
 
-    A saved result is reused only while these match, so editing the profile (its model
-    or locale, say) in tkn-audio-transcriber's config is not hidden by an old capture.
+    A saved result is reused only while these match, so editing the profile (its model,
+    locale or Azure resource, say) in tkn-audio-transcriber's config is not hidden by an
+    old capture. The --language this CLI adds is recorded separately (requested_language).
     """
     arguments = [executable, "--json", "--quiet", "config", "list", "--profile", options.profile]
     if options.config:
@@ -112,8 +121,6 @@ def recognition_settings(
         for key in _RECOGNITION_SETTINGS
         if isinstance(values.get(key), dict)
     }
-    if language:
-        settings["language"] = language
     return settings
 
 
@@ -199,6 +206,7 @@ def download_audio(info: dict[str, Any], directory: Path) -> tuple[Path, AudioDo
         ext=path.suffix.removeprefix(".") or str(result.get("ext") or ""),
         sha256=sha256_file(path),
         bytes=path.stat().st_size,
+        language=str(result["language"]) if result.get("language") else None,
     )
     (directory / _AUDIO_RECORD).write_text(
         json.dumps({"filename": path.name, "audio": audio.model_dump()}, indent=2) + "\n",
@@ -354,8 +362,8 @@ def transcribe(
 ) -> TranscriptionResult:
     """Download the audio and recognize it; the work folder is kept for a retry."""
     check_before_download(options, info, allow_cloud_upload)
-    language = resolved_language(options, info)
     audio_path, audio = download_audio(info, directory)
+    language = resolved_language(options, info, audio.language)
     segments, manifest_bytes, manifest = run_transcriber(
         executable, audio_path, directory, options, language, allow_cloud_upload,
     )
