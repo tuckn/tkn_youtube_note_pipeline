@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 import yt_dlp
+from test_acquire import extract_again
 from test_pipeline import FakeProvider
 from yt_dlp.utils import DownloadError
 
@@ -395,6 +396,33 @@ def test_earlier_transcription_is_reused_unless_refreshed(tmp_path, youtube, tra
     refreshed = acquire(URL, raw, [], refresh=True, transcription=options(transcriber))
     assert refreshed not in (first, updated, other)
     assert len(youtube.audio_calls) == 3
+
+
+def test_transcribed_capture_is_reused_when_only_volatile_metadata_changed(
+    tmp_path, youtube, transcriber,
+):
+    raw = tmp_path / "raw"
+    extract_again(youtube.info, 1)
+    first = acquire(URL, raw, [], transcription=options(transcriber))
+    extract_again(youtube.info, 2)
+    assert acquire(URL, raw, [], transcription=options(transcriber)) == first
+    assert len(list(raw.glob("*/*/manifest.json"))) == 1
+    assert len(youtube.audio_calls) == 1
+    assert read(first.parent / "metadata.info.json")["epoch"] == 1_780_000_001
+
+
+def test_transcription_reuse_follows_capture_time_not_folder_names(
+    tmp_path, youtube, transcriber,
+):
+    raw = tmp_path / "raw"
+    older = acquire(URL, raw, [], transcription=options(transcriber))
+    transcriber.segments = [*SEGMENTS[:-1], {**SEGMENTS[-1], "text": "最後に結論です"}]
+    newer = acquire(URL, raw, [], refresh=True, transcription=options(transcriber))
+    # A folder name that sorts after the newer capture, as "-10" sorts before "-9".
+    older.parent.rename(older.parent.with_name("99991231T235959Z"))
+    assert acquire(URL, raw, [], transcription=options(transcriber)) == newer
+    assert len(list(raw.glob("*/*/manifest.json"))) == 2
+    assert len(youtube.audio_calls) == 2
 
 
 def test_caption_download_failure_does_not_fall_back_to_audio(tmp_path, youtube, transcriber):

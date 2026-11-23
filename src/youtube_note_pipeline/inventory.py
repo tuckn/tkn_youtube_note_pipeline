@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -11,6 +12,7 @@ from youtube_note_pipeline.models import RawCaptureManifest
 from youtube_note_pipeline.notes import split_note
 
 SUMMARY_NOTE_TYPES = {"summary", "webClip"}
+CAPTURE_SUFFIX = re.compile(r"-(\d+)$")
 
 
 def _text(value: object) -> str | None:
@@ -74,6 +76,20 @@ def _captured_timestamp(value: datetime) -> float:
     return value.timestamp()
 
 
+def capture_order(manifest: RawCaptureManifest, path: Path) -> tuple[float, int, str]:
+    """Sort key of a video's captures, oldest first.
+
+    captured_at decides. Captures written within one clock tick (about 16 ms on
+    Windows) keep the order they were written in, which the folder suffix (-1, -2) records.
+    """
+    suffix = CAPTURE_SUFFIX.search(path.parent.name)
+    return (
+        _captured_timestamp(manifest.captured_at),
+        int(suffix.group(1)) if suffix else 0,
+        str(path),
+    )
+
+
 def build_inventory(
     raw_root: Path,
     source_root: Path,
@@ -98,11 +114,7 @@ def build_inventory(
 
     item_rows: list[tuple[float, dict[str, Any]]] = []
     for video_id, video_captures in captures.items():
-        ordered = sorted(
-            video_captures,
-            key=lambda value: (_captured_timestamp(value[0].captured_at), str(value[1])),
-            reverse=True,
-        )
+        ordered = sorted(video_captures, key=lambda value: capture_order(*value), reverse=True)
         manifest, manifest_path = ordered[0]
         caption = manifest.artifacts["captions"]
         caption_path = manifest_path.parent / caption.filename

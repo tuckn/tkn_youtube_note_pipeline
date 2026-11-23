@@ -14,6 +14,7 @@ from typing import Any
 from youtube_note_pipeline import __version__
 from youtube_note_pipeline.captions import parse_json3, select_caption
 from youtube_note_pipeline.config import AudioTranscription, user_cache_root
+from youtube_note_pipeline.inventory import capture_order
 from youtube_note_pipeline.io import sha256_bytes
 from youtube_note_pipeline.models import (
     ArtifactDigest,
@@ -32,6 +33,35 @@ TRANSCRIPTION_SEGMENTS = "transcription.jsonl"
 TRANSCRIPTION_MANIFEST = "transcription.manifest.json"
 # YouTube reports whole seconds; a larger change means the video was edited.
 VIDEO_LENGTH_TOLERANCE_SECONDS = 1
+# Top-level yt-dlp fields that differ between two extractions of an unchanged video.
+# Reusing a capture ignores them; metadata.info.json still keeps them as extracted.
+VOLATILE_METADATA_KEYS = frozenset({
+    # When and with which yt-dlp the video was extracted.
+    "epoch", "_version",
+    # The stream formats offered to the yt-dlp client of the day (signed, expiring URLs
+    # and a random User-Agent) and the one it would download, merged into the top level.
+    # These follow yt-dlp's YoutubeDL._format_fields, except "language": video_source
+    # and the caption choice read it, so a change there makes a new capture.
+    "formats", "requested_formats", "requested_downloads", "requested_subtitles",
+    "_format_sort_fields", "_has_drm", "format_index", "audio_ext", "video_ext",
+    "__working", "__needs_testing",
+    "url", "manifest_url", "manifest_stream_number", "ext", "format", "format_id",
+    "format_note", "available_at", "width", "height", "aspect_ratio", "resolution",
+    "dynamic_range", "tbr", "abr", "acodec", "asr", "audio_channels", "vbr", "fps", "vcodec",
+    "container", "filesize", "filesize_approx", "rows", "columns", "hls_media_playlist_data",
+    "player_url", "protocol", "fragment_base_url", "fragments", "is_from_start",
+    "is_dash_periods", "request_data", "preference", "language_preference", "quality",
+    "source_preference", "cookies", "http_headers", "stretched_ratio", "no_resume", "has_drm",
+    "extra_param_to_segment_url", "extra_param_to_key_url", "hls_aes", "downloader_options",
+    "impersonate", "page_url", "app", "play_path", "tc_url", "flash_version", "rtmp_live",
+    "rtmp_conn", "rtmp_protocol", "rtmp_real_time",
+    # Signed caption track and thumbnail URLs. The selected caption is compared as its
+    # own file and selection, and the thumbnail as the resolved standard JPEG.
+    "subtitles", "automatic_captions", "thumbnail", "thumbnails",
+    # Counters that move while the video stays the same.
+    "view_count", "concurrent_view_count", "like_count", "dislike_count", "repost_count",
+    "comment_count", "channel_follower_count", "average_rating", "heatmap",
+})
 
 
 def _youtube_dl_options() -> dict[str, Any]:
@@ -100,6 +130,77 @@ def _artifact(filename: str, data: bytes) -> ArtifactDigest:
     return ArtifactDigest(filename=filename, sha256=sha256_bytes(data), bytes=len(data))
 
 
+def _metadata_key(data: bytes, exact: bool) -> str:
+    """What two metadata files must share: all of it, or all but the volatile fields."""
+    if exact:
+        return sha256_bytes(data)
+    info = json.loads(data)
+    if isinstance(info, dict):
+        info = {key: value for key, value in info.items() if key not in VOLATILE_METADATA_KEYS}
+    return json.dumps(info, ensure_ascii=False, sort_keys=True)
+
+
+def _content_hashes(manifest: RawCaptureManifest) -> dict[str, str]:
+    return {key: value.sha256 for key, value in manifest.artifacts.items() if key != "metadata"}
+
+
+def _successful_captures(video_root: Path) -> list[tuple[RawCaptureManifest, Path]]:
+    """A video's successful captures, newest first, in the order that ``list`` uses."""
+    found: list[tuple[RawCaptureManifest, Path]] = []
+    for path in video_root.glob("*/manifest.json"):
+        try:
+            manifest = RawCaptureManifest.model_validate_json(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if manifest.status == "success" and "captions" in manifest.artifacts:
+            found.append((manifest, path))
+    return sorted(found, key=lambda capture: capture_order(*capture), reverse=True)
+
+
+def _reusable_capture(
+    video_root: Path, manifest: RawCaptureManifest, metadata_data: bytes, exact_metadata: bool,
+) -> Path | None:
+    """The newest successful capture, if it has the same content as ``manifest``.
+
+    Only the newest is compared, so that a video changed back to an earlier state gets a
+    capture of its own. Captions, speech recognition files, the caption selection, the
+    recorded video and the transcription must match exactly; the metadata either exactly
+    or without its volatile fields. The files must still match their recorded hashes.
+    """
+    captures = _successful_captures(video_root)
+    if not captures:
+        return None
+    previous, path = captures[0]
+    record = previous.artifacts.get("metadata")
+    if not (
+        record is not None
+        and _content_hashes(previous) == _content_hashes(manifest)
+        and previous.video == manifest.video
+        and previous.caption == manifest.caption
+        and previous.transcription == manifest.transcription
+    ):
+        return None
+    try:
+        same_metadata = _metadata_key(
+            (path.parent / record.filename).read_bytes(), exact_metadata,
+        ) == _metadata_key(metadata_data, exact_metadata)
+    except (OSError, ValueError):
+        return None
+    return path if same_metadata and _intact(path) else None
+
+
+def _intact(path: Path) -> bool:
+    """Whether a capture's files are readable and still match their recorded hashes."""
+    from youtube_note_pipeline.validation import validate_manifest
+
+    try:
+        return not validate_manifest(path)
+    except Exception:
+        # Unreadable files or captions too broken to parse (parse_json3 can raise more
+        # than ValueError): the capture is not reused, and a new one is written instead.
+        return False
+
+
 def _write_capture(
     raw_root: Path,
     info: dict[str, Any],
@@ -112,6 +213,7 @@ def _write_capture(
     dry_run: bool = False,
     thumbnail_url: str | None = None,
     transcription: tuple[TranscriptionProvenance, bytes, bytes] | None = None,
+    exact_metadata: bool = False,
 ) -> Path:
     source = video_source(info, canonical_url, thumbnail_url)
     metadata_data = json.dumps(info, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
@@ -146,21 +248,9 @@ def _write_capture(
     )
     video_root = raw_root / source.video_id
     if not refresh and not error and video_root.exists():
-        expected = {key: value.sha256 for key, value in artifacts.items()}
-        for existing in sorted(video_root.glob("*/manifest.json"), reverse=True):
-            try:
-                previous = RawCaptureManifest.model_validate_json(
-                    existing.read_text(encoding="utf-8")
-                )
-            except Exception:
-                continue
-            hashes = {key: value.sha256 for key, value in previous.artifacts.items()}
-            if (
-                previous.status == "success"
-                and hashes == expected
-                and previous.video.thumbnail == source.thumbnail
-            ):
-                return existing
+        existing = _reusable_capture(video_root, manifest, metadata_data, exact_metadata)
+        if existing is not None:
+            return existing
     target = video_root / _capture_name(captured_at)
     suffix = 1
     while target.exists():
@@ -208,18 +298,14 @@ def _previous_transcription(
 ) -> tuple[RawCaptureManifest, Path] | None:
     """The newest valid speech recognition capture made with the same settings."""
     from youtube_note_pipeline.audio_transcription import coverage_error, resolved_language
-    from youtube_note_pipeline.validation import validate_manifest
 
     if not video_root.is_dir():
         return None
     duration = float(info["duration"]) if info.get("duration") is not None else None
-    for path in sorted(video_root.glob("*/manifest.json"), reverse=True):
-        try:
-            manifest = RawCaptureManifest.model_validate_json(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, ValueError):
-            continue
+    # The same order as the reuse of a whole capture, so both pick the same newest one.
+    for manifest, path in _successful_captures(video_root):
         record = manifest.transcription
-        if not (manifest.status == "success" and manifest.is_transcribed and record):
+        if not (manifest.is_transcribed and record):
             continue
         previous_duration = manifest.video.duration_seconds
         if (
@@ -235,7 +321,7 @@ def _previous_transcription(
                 and abs(duration - previous_duration) > VIDEO_LENGTH_TOLERANCE_SECONDS
             )
             and coverage_error(duration, record.audio_duration_seconds) is None
-            and not validate_manifest(path)
+            and _intact(path)
         ):
             return manifest, path
     return None
@@ -420,4 +506,6 @@ def import_raw(
         datetime.now().astimezone(),
         refresh,
         dry_run=dry_run,
+        # The imported file is the user's own record, not a fresh yt-dlp extraction.
+        exact_metadata=True,
     )

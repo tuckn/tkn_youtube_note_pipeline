@@ -1,12 +1,16 @@
 import json
 from copy import deepcopy
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 import yt_dlp
 from yt_dlp.utils import DownloadError
 
-from youtube_note_pipeline.raw import acquire
+from youtube_note_pipeline.config import PipelineConfig
+from youtube_note_pipeline.inventory import build_inventory
+from youtube_note_pipeline.pipeline import run_acquire
+from youtube_note_pipeline.raw import acquire, import_raw
 
 FIXTURES = Path(__file__).parent / "fixtures"
 URL = "https://www.youtube.com/watch?v=TESTVID0001"
@@ -202,3 +206,151 @@ def test_thumbnail_fallback_creates_new_capture_without_changing_raw(
         second.parent / "captions.ja.json3"
     ).read_bytes()
     assert acquire(URL, tmp_path, []) == second
+
+
+def extract_again(info, run):
+    """Change what yt-dlp reports differently each time for the same unchanged video."""
+    info.update(
+        epoch=1_780_000_000 + run,
+        _version={"version": f"2026.0{run}.01", "release_git_head": f"{run:040x}"},
+        view_count=1000 + run, like_count=10 + run, comment_count=run,
+        channel_follower_count=100 + run,
+        formats=[{
+            "format_id": f"{run}40", "url": f"https://rr{run}.example.com/videoplayback?expire={run}",
+            "available_at": 1_780_000_000 + run, "http_headers": {"User-Agent": f"agent-{run}"},
+        }],
+        format_id=f"{run}40", format_note=f"client {run}", vbr=100.5 + run,
+        # A single DASH format chosen as the best one is merged into the top level.
+        fragment_base_url=f"https://rr{run}.example.com/videoplayback/expire/{run}/",
+        fragments=[{"url": f"https://rr{run}.example.com/sq/0", "duration": 5.0}],
+        thumbnail=f"https://i.ytimg.com/vi_webp/{info['id']}/maxresdefault.webp?run={run}",
+        thumbnails=[{"id": "0", "url": f"https://i.ytimg.com/vi/{info['id']}/hq.jpg?sqp={run}"}],
+    )
+    # yt-dlp adds some format flags only when the chosen format has them.
+    info["__working"] = bool(run % 2)
+    info.pop("is_dash_periods", None)
+    if run % 2:
+        info["is_dash_periods"] = True
+    for tracks in (*info["subtitles"].values(), *info["automatic_captions"].values()):
+        for track in tracks:
+            base, _, query = track["url"].partition("?")
+            kept = [part for part in query.split("&") if part and not part.startswith("ei=")]
+            track["url"] = base + "?" + "&".join([*kept, f"ei=run{run}"])
+            track["__yt_dlp_client"] = f"client-{run}"
+
+
+def captures(raw_root):
+    return sorted(path.parent.name for path in raw_root.glob("*/*/manifest.json"))
+
+
+def test_reacquiring_an_unchanged_video_reuses_the_capture(tmp_path, downloader):
+    config = PipelineConfig(**{name: tmp_path / name for name in (
+        "raw_root", "source_root", "summary_root", "reports_root",
+    )})
+    extract_again(downloader.info, 1)
+    first = run_acquire(URL, config)
+    assert first.status == "created"
+    saved = (first.path.parent / "metadata.info.json").read_bytes()
+
+    extract_again(downloader.info, 2)
+    second = run_acquire(URL, config)
+    assert second.status == "unchanged"
+    assert second.path == first.path
+    assert len(captures(config.raw_root)) == 1
+    # The kept metadata stays as first extracted, volatile fields included.
+    assert (first.path.parent / "metadata.info.json").read_bytes() == saved
+    assert json.loads(saved)["epoch"] == 1_780_000_001
+    assert run_acquire(URL, config, refresh=True).status == "created"
+
+
+@pytest.mark.parametrize("change", ["description", "chapters", "caption_track", "caption_text"])
+def test_changed_video_or_caption_makes_a_new_capture(tmp_path, downloader, change):
+    first = acquire(URL, tmp_path, [])
+    extract_again(downloader.info, 2)
+    if change == "description":
+        downloader.info["description"] += " Corrected."
+    elif change == "chapters":
+        downloader.info["chapters"] = [{"start_time": 0.0, "end_time": 12.0, "title": "Intro"}]
+    elif change == "caption_track":
+        # The same caption text, selected from another track.
+        downloader.info["automatic_captions"] = {
+            "ja-orig": downloader.info["automatic_captions"].pop("ja"),
+        }
+    else:
+        events = json.loads(downloader.body)
+        events["events"][0]["segs"][0]["utf8"] += "!"
+        downloader.body = json.dumps(events).encode("utf-8")
+    second = acquire(URL, tmp_path, [])
+    assert second != first
+    assert len(captures(tmp_path)) == 2
+    assert acquire(URL, tmp_path, []) == second
+    if change == "caption_track":
+        before, after = (json.loads(path.read_text(encoding="utf-8")) for path in (first, second))
+        assert before["artifacts"]["captions"]["sha256"] == after["artifacts"]["captions"]["sha256"]
+        assert (before["caption"]["language"], after["caption"]["language"]) == ("ja", "ja-orig")
+
+
+def test_video_changed_back_is_compared_with_the_newest_capture(tmp_path, downloader):
+    original = downloader.info["title"]
+    first = acquire(URL, tmp_path, [])
+    downloader.info["title"] = "Renamed"
+    renamed = acquire(URL, tmp_path, [])
+    downloader.info["title"] = original
+    extract_again(downloader.info, 3)
+    restored = acquire(URL, tmp_path, [])
+    # An older capture with the same content would hide the change from list.
+    assert restored not in (first, renamed)
+    assert len(captures(tmp_path)) == 3
+
+
+@pytest.mark.parametrize("damage", ["changed", "not_json3", "unreadable"])
+def test_damaged_capture_is_not_reused(tmp_path, downloader, damage):
+    first = acquire(URL, tmp_path, [])
+    captions = first.parent / "captions.ja.json3"
+    if damage == "changed":
+        captions.write_bytes(b'{"events": []}')
+    elif damage == "not_json3":
+        captions.write_bytes(b"[]")
+    else:
+        captions.unlink()
+        captions.mkdir()
+    extract_again(downloader.info, 2)
+    second = acquire(URL, tmp_path, [])
+    assert second != first
+    assert json.loads(second.read_text(encoding="utf-8"))["status"] == "success"
+    assert (second.parent / "captions.ja.json3").read_bytes() == downloader.body
+
+
+def test_captures_written_in_one_clock_tick_keep_their_order(tmp_path, monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 23, 12, 0, tzinfo=UTC)
+
+    monkeypatch.setattr("youtube_note_pipeline.raw.datetime", Clock)
+    metadata = tmp_path / "input" / "metadata.info.json"
+    metadata.parent.mkdir()
+    info = json.loads((FIXTURES / "metadata.info.json").read_text(encoding="utf-8"))
+    raw = tmp_path / "raw"
+    metadata.write_text(json.dumps(info), encoding="utf-8")
+    first = import_raw(metadata, FIXTURES / "captions.ja.json3", raw)
+    metadata.write_text(json.dumps({**info, "title": "Renamed"}), encoding="utf-8")
+    second = import_raw(metadata, FIXTURES / "captions.ja.json3", raw)
+    assert (first.parent.name, second.parent.name) == ("20261123T120000Z", "20261123T120000Z-1")
+    assert import_raw(metadata, FIXTURES / "captions.ja.json3", raw) == second
+    inventory = build_inventory(raw, tmp_path / "source", tmp_path / "summary")
+    assert inventory["items"][0]["capture"]["manifest_path"] == str(second)
+
+
+def test_import_compares_the_whole_metadata_file(tmp_path):
+    metadata = tmp_path / "input" / "metadata.info.json"
+    metadata.parent.mkdir()
+    info = json.loads((FIXTURES / "metadata.info.json").read_text(encoding="utf-8"))
+    metadata.write_text(json.dumps(info), encoding="utf-8")
+    raw = tmp_path / "raw"
+    first = import_raw(metadata, FIXTURES / "captions.ja.json3", raw)
+    assert import_raw(metadata, FIXTURES / "captions.ja.json3", raw) == first
+    # An imported file is the user's own record: a field yt-dlp changes on every
+    # extraction still makes a new capture here.
+    metadata.write_text(json.dumps({**info, "view_count": 5}), encoding="utf-8")
+    assert import_raw(metadata, FIXTURES / "captions.ja.json3", raw) != first
