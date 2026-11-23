@@ -225,6 +225,51 @@ def test_english_automatic_captions_are_split_into_valid_paragraphs() -> None:
     assert validate_transcript(transcript, segments, 80.0) == []
 
 
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        ("[]", "top level must be an object"),
+        ("null", "top level must be an object"),
+        ('"text"', "top level must be an object"),
+        ('{"events": null}', "events must be a list"),
+        ('{"events": "abc"}', "events must be a list"),
+        ('{"events": ["abc"]}', "each event must be an object"),
+        ('{"events": [{"tStartMs": 0, "segs": null}]}', "segs must be a list of objects"),
+        ('{"events": [{"tStartMs": 0, "segs": "abc"}]}', "segs must be a list of objects"),
+        ('{"events": [{"tStartMs": 0, "segs": ["abc"]}]}', "segs must be a list of objects"),
+        ('{"events": [{"tStartMs": Infinity, "segs": [{"utf8": "a"}]}]}', "invalid timing"),
+        ('{"events": [{"tStartMs": true, "segs": [{"utf8": "a"}]}]}', "invalid timing"),
+        ('{"events": [{"tStartMs": 0, "dDurationMs": false, "segs": [{"utf8": "a"}]}]}',
+         "invalid timing"),
+        ('{"events": [{"tStartMs": 0, "segs": [{"utf8": null}]}]}', "utf8 must be text"),
+        ('{"events": [{"tStartMs": 0, "segs": [{"utf8": 5}]}]}', "utf8 must be text"),
+    ],
+)
+def test_json3_of_another_shape_is_a_value_error(payload: str, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        parse_json3(payload)
+
+
+def test_json3_control_events_without_text_or_timing_are_skipped() -> None:
+    payload = {"events": [
+        {"id": 1, "wpWinPosId": 1, "wsWinStyleId": 1},
+        {"tStartMs": 0, "dDurationMs": 4000, "segs": [{"utf8": "最初の"}, {"utf8": "論点です。"}]},
+        {"segs": [{"utf8": "\n"}]},
+        {"tStartMs": 4000, "dDurationMs": 2000, "aAppend": 1, "segs": [{"acAsrConf": 0}]},
+        {"tStartMs": 6000, "segs": [{"utf8": "次です。"}]},
+    ]}
+    assert parse_json3(json.dumps(payload)) == [
+        TranscriptSegment(start_ms=0, end_ms=4000, text="最初の論点です。"),
+        TranscriptSegment(start_ms=6000, end_ms=6000, text="次です。"),
+    ]
+
+
+def test_json3_nested_too_deeply_is_a_value_error() -> None:
+    with pytest.raises(ValueError, match="invalid captions JSON3") as raised:
+        parse_json3("[" * 100_000 + "]" * 100_000)
+    assert isinstance(raised.value.__cause__, RecursionError)
+
+
 def test_json3_rejects_empty_events() -> None:
     empty = json.dumps({"events": [{"tStartMs": 0, "segs": []}]})
     try:

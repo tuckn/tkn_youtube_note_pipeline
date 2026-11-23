@@ -303,7 +303,9 @@ def test_video_changed_back_is_compared_with_the_newest_capture(tmp_path, downlo
     assert len(captures(tmp_path)) == 3
 
 
-@pytest.mark.parametrize("damage", ["changed", "not_json3", "unreadable"])
+@pytest.mark.parametrize(
+    "damage", ["changed", "not_json3", "unreadable", "metadata_nested_too_deeply"],
+)
 def test_damaged_capture_is_not_reused(tmp_path, downloader, damage):
     first = acquire(URL, tmp_path, [])
     captions = first.parent / "captions.ja.json3"
@@ -311,6 +313,8 @@ def test_damaged_capture_is_not_reused(tmp_path, downloader, damage):
         captions.write_bytes(b'{"events": []}')
     elif damage == "not_json3":
         captions.write_bytes(b"[]")
+    elif damage == "metadata_nested_too_deeply":
+        (first.parent / "metadata.info.json").write_text("[" * 100_000 + "]" * 100_000)
     else:
         captions.unlink()
         captions.mkdir()

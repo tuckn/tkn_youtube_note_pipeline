@@ -114,21 +114,37 @@ def select_caption(
 def parse_json3(data: bytes | str) -> list[TranscriptSegment]:
     try:
         payload = json.loads(data)
-    except (UnicodeDecodeError, json.JSONDecodeError, TypeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, RecursionError) as exc:
+        # RecursionError: JSON nested too deeply to decode.
         raise ValueError(f"invalid captions JSON3: {exc}") from exc
+    # A JSON value of another shape is invalid captions too: callers treat ValueError
+    # as broken captions, so it must not surface as AttributeError or TypeError.
+    if not isinstance(payload, dict):
+        raise ValueError("invalid captions JSON3: the top level must be an object")
+    events = payload.get("events", [])
+    if not isinstance(events, list):
+        raise ValueError("invalid captions JSON3: events must be a list")
     segments: list[TranscriptSegment] = []
-    for event in payload.get("events", []):
-        text = re.sub(
-            r"\s+",
-            " ",
-            "".join(str(segment.get("utf8", "")) for segment in event.get("segs", [])),
-        ).strip()
+    for event in events:
+        if not isinstance(event, dict):
+            raise ValueError("invalid captions JSON3: each event must be an object")
+        parts = event.get("segs", [])
+        if not isinstance(parts, list) or not all(isinstance(part, dict) for part in parts):
+            raise ValueError("invalid captions JSON3: segs must be a list of objects")
+        texts = [part.get("utf8", "") for part in parts]
+        if not all(isinstance(value, str) for value in texts):
+            raise ValueError("invalid captions JSON3: utf8 must be text")
+        text = re.sub(r"\s+", " ", "".join(texts)).strip()
         if not text:
             continue
+        # int() would read true and false as 1 and 0.
+        if any(isinstance(event.get(key), bool) for key in ("tStartMs", "dDurationMs")):
+            raise ValueError("text event has invalid timing")
         try:
             start_ms = int(event["tStartMs"])
             end_ms = start_ms + max(0, int(event.get("dDurationMs", 0)))
-        except (KeyError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            # OverflowError: JSON allows Infinity, which int() cannot convert.
             raise ValueError("text event has invalid timing") from exc
         segments.append(TranscriptSegment(start_ms=start_ms, end_ms=end_ms, text=text))
     if not segments:

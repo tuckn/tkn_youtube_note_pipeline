@@ -134,10 +134,16 @@ def _metadata_key(data: bytes, exact: bool) -> str:
     """What two metadata files must share: all of it, or all but the volatile fields."""
     if exact:
         return sha256_bytes(data)
-    info = json.loads(data)
-    if isinstance(info, dict):
-        info = {key: value for key, value in info.items() if key not in VOLATILE_METADATA_KEYS}
-    return json.dumps(info, ensure_ascii=False, sort_keys=True)
+    try:
+        info = json.loads(data)
+        if isinstance(info, dict):
+            info = {
+                key: value for key, value in info.items() if key not in VOLATILE_METADATA_KEYS
+            }
+        return json.dumps(info, ensure_ascii=False, sort_keys=True)
+    except RecursionError as exc:
+        # Decoding or encoding JSON nested too deeply.
+        raise ValueError(f"metadata JSON is nested too deeply: {exc}") from exc
 
 
 def _content_hashes(manifest: RawCaptureManifest) -> dict[str, str]:
@@ -195,9 +201,8 @@ def _intact(path: Path) -> bool:
 
     try:
         return not validate_manifest(path)
-    except Exception:
-        # Unreadable files or captions too broken to parse (parse_json3 can raise more
-        # than ValueError): the capture is not reused, and a new one is written instead.
+    except (OSError, ValueError):
+        # An unreadable capture is not reused; a new one is written instead.
         return False
 
 
