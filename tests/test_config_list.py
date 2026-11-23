@@ -59,7 +59,7 @@ def test_config_list_output_and_read_only_defaults(tmp_path, monkeypatch, capsys
     if options:
         payload = json.loads(captured.out)
         assert payload["sources"] == ["built-in defaults"]
-        assert payload["effective_schema_version"] == "2.0.0"
+        assert payload["effective_schema_version"] == "2.1.0"
         assert payload["source_schema_versions"] == []
         assert payload["winning_sources"]["sources"] == "built-in defaults"
         assert payload["selected"]["source"] == "default"
@@ -74,7 +74,7 @@ def test_config_list_output_and_read_only_defaults(tmp_path, monkeypatch, capsys
         assert "values.genai_profiles.codex-gpt62sol.model=gpt-6.2-sol" in lines
         assert "selected.connection.model=gpt-6.2-sol" in lines
         assert "sources[0]=built-in defaults" in lines
-        assert "effective_schema_version=2.0.0" in lines
+        assert "effective_schema_version=2.1.0" in lines
     assert set(tmp_path.rglob("*")) == before
 
 
@@ -136,6 +136,7 @@ def test_winning_sources_follow_nested_merge_and_selected_cli_profile(tmp_path, 
         "connection.model": "CLI options",
         "connection.timeout_seconds": "CLI options",
         "prompt_profile": "CLI options",
+        "audio_transcription.enabled": "built-in defaults",
     }
     assert resolved.config.connection.model == "cli-model"
     assert resolved.config.connection.timeout_seconds == 60
@@ -179,7 +180,7 @@ def test_each_source_schema_version_is_reported(tmp_path, monkeypatch, capsys):
     lines = capsys.readouterr().out.splitlines()
     assert "source_schema_versions[0].schema_version=2.0.3" in lines
     assert "source_schema_versions[0].migrated=false" in lines
-    assert "effective_schema_version=2.0.0" in lines
+    assert "effective_schema_version=2.1.0" in lines
 
 
 @pytest.mark.parametrize("version", [None, "99.0.0", "1.0.0"])

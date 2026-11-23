@@ -14,6 +14,8 @@ from youtube_note_pipeline.models import RawCaptureManifest
 from youtube_note_pipeline.naming import file_uri_to_path
 from youtube_note_pipeline.notes import (
     SOURCE_NOTE_SCHEMA_VERSION,
+    SPEECH_RECOGNITION,
+    TRANSCRIPTION_FIELDS,
     compact_description,
     split_note,
     summary_section,
@@ -168,6 +170,17 @@ def validate_manifest(path: Path) -> list[str]:
             errors.append(f"size mismatch: {artifact.filename}")
         if sha256_file(artifact_path) != artifact.sha256:
             errors.append(f"SHA-256 mismatch: {artifact.filename}")
+    transcribed = manifest.caption is not None and (
+        manifest.caption.source_kind == "audio_transcription"
+    )
+    if transcribed or manifest.transcription is not None:
+        if not transcribed or manifest.transcription is None:
+            errors.append("speech recognition captions and transcription provenance must agree")
+        if manifest.schema_version != "1.1":
+            errors.append("speech recognition captures must use manifest schema_version 1.1")
+        for name in ("transcription_segments", "transcription_manifest"):
+            if manifest.status == "success" and name not in manifest.artifacts:
+                errors.append(f"speech recognition capture is missing the {name} artifact")
     if manifest.status == "success":
         if not manifest.caption or "captions" not in manifest.artifacts:
             errors.append("successful manifest must contain a caption artifact")
@@ -210,7 +223,20 @@ def validate_source(path: Path, require_transcript: bool = True) -> list[str]:
     for key in ("summary", "medium", "site", "reviewStatus"):
         if key in metadata:
             errors.append(f"{key} must not be stored on the source note")
-    errors.extend(_validate_frontmatter_order(text, SOURCE_FRONTMATTER_ORDER, "source"))
+    expected_order = SOURCE_FRONTMATTER_ORDER
+    if any(key in metadata for key in TRANSCRIPTION_FIELDS):
+        if metadata.get("transcriptSource") != SPEECH_RECOGNITION:
+            errors.append(f"transcriptSource must be '{SPEECH_RECOGNITION}' when present")
+        transcriber = metadata.get("transcriber")
+        if not isinstance(transcriber, str) or not transcriber.strip():
+            errors.append("transcriber must be a non-empty string with transcriptSource")
+        position = SOURCE_FRONTMATTER_ORDER.index("generator")
+        expected_order = [
+            *SOURCE_FRONTMATTER_ORDER[:position],
+            *TRANSCRIPTION_FIELDS,
+            *SOURCE_FRONTMATTER_ORDER[position:],
+        ]
+    errors.extend(_validate_frontmatter_order(text, expected_order, "source"))
     url = str(metadata.get("url") or "")
     title = str(metadata.get("title") or "")
     if f"# {title}" not in body:
@@ -233,6 +259,8 @@ def validate_source_against_manifest(source: Path, manifest_path: Path) -> list[
         source_video_id, _ = canonical_video_url(str(metadata.get("url") or ""))
         if source_video_id != manifest.video.video_id:
             errors.append("source URL does not match manifest video ID")
+        if (metadata.get("transcriptSource") == SPEECH_RECOGNITION) != manifest.is_transcribed:
+            errors.append("source transcriptSource does not match the manifest captions")
         caption = manifest.artifacts["captions"]
         expected = parse_json3((manifest_path.parent / caption.filename).read_bytes())
         transcript = transcript_from_source(source.read_text(encoding="utf-8"))

@@ -318,7 +318,7 @@ def test_ingest_uses_only_the_selected_source(backend, tmp_path, monkeypatch, ca
     )
     monkeypatch.setattr(
         pipeline, "acquire",
-        lambda url, raw_root, languages, refresh: import_raw(
+        lambda url, raw_root, languages, refresh, **options: import_raw(
             FIXTURES / "metadata.info.json", FIXTURES / "captions.ja.json3", raw_root,
         ),
     )

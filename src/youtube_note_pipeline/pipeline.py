@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from youtube_note_pipeline import audio_transcription
 from youtube_note_pipeline.captions import parse_json3, render_transcript, validate_transcript
 from youtube_note_pipeline.config import PipelineConfig
 from youtube_note_pipeline.console_logging import log_success
@@ -22,6 +23,7 @@ from youtube_note_pipeline.naming import (
     build_summary_filename,
 )
 from youtube_note_pipeline.notes import (
+    SPEECH_RECOGNITION,
     render_source,
     render_summary,
     split_note,
@@ -136,7 +138,7 @@ def build_source(
     caption = manifest.artifacts["captions"]
     segments = parse_json3((manifest_path.parent / caption.filename).read_bytes())
     transcript_errors = validate_transcript(
-        render_transcript(segments),
+        render_transcript(segments, segment_breaks=manifest.is_transcribed),
         segments,
         manifest.video.duration_seconds,
     )
@@ -173,7 +175,14 @@ def build_source(
     if errors:
         raise ValueError("source validation failed: " + "; ".join(errors))
     log_success(logger, "Source note %s: %s", status, target)
-    return StageResult(target, status, {"segments": len(segments), "validated": True})
+    return StageResult(target, status, {
+        "segments": len(segments), "validated": True,
+        "transcript_source": _transcript_source(manifest),
+    })
+
+
+def _transcript_source(manifest: RawCaptureManifest) -> str:
+    return "speech_recognition" if manifest.is_transcribed else "captions"
 
 
 def _video_from_source(path: Path) -> VideoSource:
@@ -367,13 +376,20 @@ def build_summary(
                 )
             elif resources_changed:
                 logger.info("Summary generation resources changed; updating %s", target)
-    transcript = transcript_from_source(source_path.read_text(encoding="utf-8"))
+    source_text = source_path.read_text(encoding="utf-8")
+    transcript = transcript_from_source(source_text)
+    transcript_source = (
+        "speech_recognition"
+        if split_note(source_text)[0].get("transcriptSource") == SPEECH_RECOGNITION
+        else "captions"
+    )
     input_hash = hashlib.sha256(transcript.encode("utf-8")).hexdigest()
     request = SummaryRequest(
         video=video,
         transcript=transcript,
         prompt_version=PROMPT_ENVELOPE_VERSION,
         input_hash=input_hash,
+        transcript_source=transcript_source,  # type: ignore[arg-type]
     )
     if dry_run:
         if existing_metadata and existing_metadata.get("created"):
@@ -386,6 +402,7 @@ def build_summary(
                 "action": action,
                 "reason": reason,
                 "input_hash": input_hash,
+                "transcript_source": transcript_source,
                 "ai_execution": "not_run",
                 "summary_profile": profile.name,
                 "bridge_plan": provider.plan(request),
@@ -461,6 +478,7 @@ def build_summary(
             "template_sha256": result.template_sha256,
             "previous_prompt_version": previous_prompt_version,
             "input_hash": input_hash,
+            "transcript_source": transcript_source,
         },
     )
 
@@ -526,10 +544,17 @@ def run_acquire(
                 "network": "not_run",
                 "exact_capture_path": None,
                 "reason": "caption availability and content require acquisition",
+                "audio_transcription": audio_transcription.planned(
+                    config.audio_transcription, config.allow_cloud_upload,
+                ),
             },
         )
     previous = set((config.raw_root / video_id).glob("*/manifest.json"))
-    manifest = acquire(url, config.raw_root, config.fallback_languages, refresh)
+    manifest = acquire(
+        url, config.raw_root, config.fallback_languages, refresh,
+        transcription=config.audio_transcription,
+        allow_cloud_upload=config.allow_cloud_upload,
+    )
     parsed = RawCaptureManifest.model_validate_json(manifest.read_text(encoding="utf-8"))
     status = (
         "failed"
@@ -540,7 +565,17 @@ def run_acquire(
         logger.error("Raw capture failed: %s", parsed.error)
     else:
         log_success(logger, "Raw capture ready: %s", manifest)
-    return StageResult(manifest, status, {"capture_status": parsed.status, "error": parsed.error})
+    details: dict[str, Any] = {"capture_status": parsed.status, "error": parsed.error}
+    if parsed.status == "success":
+        details["transcript_source"] = _transcript_source(parsed)
+    if parsed.transcription is not None:
+        record = parsed.transcription
+        details["transcription"] = {
+            "tool": record.tool, "tool_version": record.tool_version,
+            "profile": record.profile, "mode": record.mode,
+            "provider": record.provider, "model": record.model, "language": record.language,
+        }
+    return StageResult(manifest, status, details)
 
 
 def run_import(

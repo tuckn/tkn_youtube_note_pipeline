@@ -63,7 +63,16 @@ def parse_summary_prompt(payload: bytes, source: str) -> SummaryPrompt:
     )
 
 
+SPEECH_RECOGNITION_NOTICE = (
+    "TRANSCRIPT_SOURCE: speech recognition of the audio, not YouTube captions. "
+    "It can contain recognition errors, especially in numbers, names and technical terms. "
+    "When such a value looks implausible or inconsistent, do not state it as a confirmed fact.\n"
+)
+
+
 def render_summary_prompt(prompt: SummaryPrompt, request: SummaryRequest) -> str:
+    # Caption transcripts keep the original envelope text.
+    notice = SPEECH_RECOGNITION_NOTICE if request.transcript_source == "speech_recognition" else ""
     return (
         f"{prompt.instructions}\n\n"
         "# Application-managed input\n\n"
@@ -73,7 +82,8 @@ def render_summary_prompt(prompt: SummaryPrompt, request: SummaryRequest) -> str
         f"PROMPT_ID: {prompt.prompt_id}\n"
         f"PROMPT_DOCUMENT_VERSION: {prompt.version}\n"
         f"TITLE: {request.video.title}\n"
-        f"URL: {request.video.canonical_url}\n\n"
+        f"URL: {request.video.canonical_url}\n"
+        f"{notice}\n"
         "BEGIN_TRANSCRIPT\n"
         f"{request.transcript}\n"
         "END_TRANSCRIPT\n\n"

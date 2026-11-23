@@ -26,8 +26,9 @@ from youtube_note_pipeline.summary_resources import (
 
 APP_DIRECTORY = "youtube_note_pipeline"
 DEFAULT_CONFIG_RESOURCE = "resources/config.example.yaml"
-CONFIG_SCHEMA_VERSION = "2.0.0"
-_SUPPORTED_SCHEMA_VERSION = re.compile(r"2\.0\.(0|[1-9]\d*)")
+CONFIG_SCHEMA_VERSION = "2.1.0"
+# 2.1.0 added audio_transcription; 2.0.x files remain valid as written.
+_SUPPORTED_SCHEMA_VERSION = re.compile(r"2\.[01]\.(0|[1-9]\d*)")
 _NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
 BUILT_IN = "built-in defaults"
 CLI = "CLI options"
@@ -36,6 +37,9 @@ IMPLICIT_SOURCE = "default"
 DEFAULT_GENERATION_PROFILE = "default"
 DEFAULT_GENAI_PROFILE = "codex-gpt62sol"
 DEFAULT_MODEL = "gpt-6.2-sol"
+DEFAULT_TRANSCRIBER = "tkn-audio-transcriber"
+DEFAULT_TRANSCRIPTION_PROFILE = "local/local-small"
+_TRANSCRIPTION_PROFILE = re.compile(r"(local|cloud)/[^/\s]+")
 _LEGACY_HINT = (
     "configuration 1.0.0 is no longer read: move raw_root, source_root and summary_root "
     "to sources.<name>.raw.dir, source_notes.dir and summary_notes.dir, reports_root to "
@@ -141,6 +145,31 @@ class Generation(StrictModel):
     profiles: dict[str, GenerationProfile] = Field(default_factory=_default_generation_profiles)
 
 
+class AudioTranscription(StrictModel):
+    """Speech recognition used only when a video has no allowed caption track."""
+
+    enabled: bool = False
+    executable: str = Field(default=DEFAULT_TRANSCRIBER, min_length=1)
+    # tkn-audio-transcriber's own config file; null: its user configuration.
+    config: str | None = Field(default=None, min_length=1)
+    # Always MODE/NAME, so the transcriber's own active profile (possibly cloud) is never used.
+    profile: str = DEFAULT_TRANSCRIPTION_PROFILE
+    # null: the language in the video metadata.
+    language: str | None = Field(default=None, min_length=1)
+    max_duration_seconds: int = Field(default=7200, gt=0, le=86400)
+
+    @field_validator("profile")
+    @classmethod
+    def validate_profile(cls, value: str) -> str:
+        if _TRANSCRIPTION_PROFILE.fullmatch(value) is None:
+            raise ValueError("profile must be local/NAME or cloud/NAME")
+        return value
+
+    @property
+    def mode(self) -> str:
+        return self.profile.split("/", 1)[0]
+
+
 def default_genai_profiles() -> dict[str, GenAIProfile]:
     return {
         DEFAULT_GENAI_PROFILE: GenAIProfile(
@@ -163,6 +192,7 @@ class Settings(StrictModel):
     state_dir: str | None = Field(default=None, min_length=1)
     genai_profiles: dict[str, GenAIProfile] = Field(default_factory=default_genai_profiles)
     generation: Generation = Field(default_factory=Generation)
+    audio_transcription: AudioTranscription = Field(default_factory=AudioTranscription)
 
 
 def _default_connection() -> GenAIProfile:
@@ -184,6 +214,9 @@ class PipelineConfig(BaseModel):
     genai_profile: str = DEFAULT_GENAI_PROFILE
     connection: GenAIProfile = Field(default_factory=_default_connection)
     prompt_profile: str = DEFAULT_SUMMARY_PROFILE
+    audio_transcription: AudioTranscription = Field(default_factory=AudioTranscription)
+    # Per-run approval to send audio to a cloud transcription profile; never stored in config.
+    allow_cloud_upload: bool = False
 
     @field_validator("prompt_profile")
     @classmethod
@@ -418,7 +451,7 @@ def _load_layer(path: Path) -> tuple[dict[str, Any], str]:
         hint = f"; {_LEGACY_HINT}" if legacy else ""
         raise ValueError(
             f"invalid configuration {path}: schema_version must be "
-            f'"{CONFIG_SCHEMA_VERSION}" (2.0.x accepted); got {version!r}{hint}'
+            f'"{CONFIG_SCHEMA_VERSION}" (2.0.x and 2.1.x accepted); got {version!r}{hint}'
         )
     try:
         _validate_layer(layer)
@@ -447,13 +480,24 @@ def _resolve_paths(layer: dict[str, Any], base: Path) -> None:
         if not isinstance(cli, dict):
             continue
         executable = cli.get("executable")
-        # A bare command name is searched on PATH; only path-like values are resolved.
-        if isinstance(executable, str) and (
-            Path(executable).is_absolute() or executable.startswith("~")
-            or "/" in executable or "\\" in executable
-            or Path(executable).drive  # Windows drive-relative, such as D:codex.exe.
-        ):
+        if isinstance(executable, str) and _path_like(executable):
             cli["executable"] = _absolute(executable, base)
+    audio = layer.get("audio_transcription")
+    if isinstance(audio, dict):
+        if isinstance(audio.get("config"), str):
+            audio["config"] = _absolute(audio["config"], base)
+        executable = audio.get("executable")
+        if isinstance(executable, str) and _path_like(executable):
+            audio["executable"] = _absolute(executable, base)
+
+
+def _path_like(executable: str) -> bool:
+    """A bare command name is searched on PATH; only path-like values are resolved."""
+    return bool(
+        Path(executable).is_absolute() or executable.startswith("~")
+        or "/" in executable or "\\" in executable
+        or Path(executable).drive  # Windows drive-relative, such as D:codex.exe.
+    )
 
 
 def _check_references(settings: Settings) -> None:
@@ -564,6 +608,19 @@ def _select(
             ) from None
         origins.update(dict.fromkeys((f"connection.{key}" for key in updates), CLI))
 
+    audio_transcription = settings.audio_transcription
+    if overrides.get("transcribe_audio") is not None:
+        audio_transcription = audio_transcription.model_copy(
+            update={"enabled": bool(overrides["transcribe_audio"])}
+        )
+        origins["audio_transcription.enabled"] = CLI
+    else:
+        origins["audio_transcription.enabled"] = winning_sources.get(
+            ("audio_transcription", "enabled"), BUILT_IN,
+        )
+    if overrides.get("allow_cloud_upload"):
+        origins["allow_cloud_upload"] = CLI
+
     prompt_profile = overrides.get("prompt_profile")
     if prompt_profile is not None:
         origins["prompt_profile"] = CLI
@@ -597,6 +654,8 @@ def _select(
             genai_profile=genai_name,
             connection=connection,
             prompt_profile=prompt_profile,
+            audio_transcription=audio_transcription,
+            allow_cloud_upload=bool(overrides.get("allow_cloud_upload")),
         )
     except ValidationError as exc:
         # The message names each field without its input; it is the whole diagnostic.
@@ -695,6 +754,8 @@ def public_selection(config: PipelineConfig) -> dict[str, Any]:
         "genai_profile": config.genai_profile,
         "prompt_profile": config.prompt_profile,
         "connection": _public_profile(config.connection.model_dump(mode="json")),
+        "audio_transcription": config.audio_transcription.model_dump(mode="json"),
+        "allow_cloud_upload": config.allow_cloud_upload,
     }
 
 

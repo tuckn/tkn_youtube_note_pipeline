@@ -174,7 +174,8 @@ def test_no_allowed_caption_does_not_download(tmp_path, downloader):
     manifest_path = acquire(URL, tmp_path, [])
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["status"] == "failure"
-    assert manifest["error"] == "No allowed complete caption track was available"
+    assert manifest["error"].startswith("No allowed complete caption track was available")
+    assert "--transcribe-audio" in manifest["error"]
     assert manifest["video"]["title"] == downloader.info["title"]
     assert not downloader.calls
 

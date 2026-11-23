@@ -23,6 +23,17 @@ from youtube_note_pipeline.yaml_format import load_yaml, normalize_note, yaml_qu
 
 SOURCE_NOTE_SCHEMA_VERSION = "1.0"
 DESCRIPTION_MAX_CHARS = 240
+# Optional source note fields, written only when the transcript came from speech recognition.
+SPEECH_RECOGNITION = "speech-recognition"
+TRANSCRIPTION_FIELDS = ("transcriptSource", "transcriber")
+
+
+def speech_recognition_notice(transcriber: str) -> str:
+    return (
+        "> [!NOTE]\n"
+        f"> この文字起こしは、YouTube の字幕ではなく、音声認識（{transcriber}）から作りました。"
+        "数字・固有名詞などの聞き取りの誤りを含むことがあります。"
+    )
 
 
 def compact_description(value: str, max_chars: int = DESCRIPTION_MAX_CHARS) -> str:
@@ -127,6 +138,15 @@ def render_source(
         author_lines = [f"author: {yaml_quote(video.author)}"]
     elif video.author:
         author_lines = ["author:", *(f"  - {yaml_quote(item)}" for item in video.author)]
+    transcription_lines: list[str] = []
+    notice: list[str] = []
+    if manifest.transcription is not None:
+        transcriber = manifest.transcription.description()
+        transcription_lines = [
+            f"transcriptSource: {SPEECH_RECOGNITION}",
+            f"transcriber: {yaml_quote(transcriber)}",
+        ]
+        notice = [speech_recognition_notice(transcriber), ""]
     frontmatter = [
         "---",
         "type: transcript",
@@ -140,6 +160,7 @@ def render_source(
         "favicon: https://www.youtube.com/favicon.ico",
         *author_lines,
         f"published: {yaml_quote(video.published)}",
+        *transcription_lines,
         "generator: youtube-note-pipeline",
         f"created: {yaml_quote(created_text)}",
         f"updated: {yaml_quote(now.isoformat(timespec='seconds'))}",
@@ -150,11 +171,12 @@ def render_source(
         "",
         f"![]({video.canonical_url})",
         "",
+        *notice,
         "---",
         "",
         "## Transcript",
         "",
-        render_transcript(segments),
+        render_transcript(segments, segment_breaks=manifest.is_transcribed),
         "",
     ]
     return "\n".join(frontmatter)

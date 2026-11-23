@@ -7,6 +7,45 @@
 
 ## Unreleased
 
+### 追加
+
+- 字幕のない動画を、音声認識で文字起こしして要約まで進められるようにしました。選べる字幕トラックが1つもないときだけ、
+  音声だけをダウンロードし、別の CLI の tkn-audio-transcriber で文字起こしして、字幕の代わりに使います。
+  これまでは `No allowed complete caption track was available` で止まり、手作業でしかノートにできませんでした。
+  - 既定では無効です。設定の `audio_transcription.enabled`、または実行ごとの `--transcribe-audio` /
+    `--no-transcribe-audio`（`ingest`・`acquire`）で切り替えます。音声のダウンロードは字幕よりずっと重く、
+    YouTube の取得制限にも関わるためです。字幕のダウンロードの失敗（429など）では音声へ進まず、
+    動画の長さが `audio_transcription.max_duration_seconds`（既定 7200秒）を超えるか不明なら、音声を取りません。
+  - 音声認識のプロファイルは `audio_transcription.profile` に `local/NAME` か `cloud/NAME` の形で必ず書きます
+    （既定 `local/local-small`）。tkn-audio-transcriber 側の既定のプロファイルには任せません。
+    `cloud/` のプロファイルは音声を外部へ送るため、実行ごとの `--allow-cloud-upload` がなければ、音声を取る前に止めます。
+    この承認は設定ファイルに書けません（tkn-audio-transcriber と同じ扱い）。
+  - tkn-audio-transcriber は CLI として呼び、この CLI の依存には入れません（必要な Python の版と
+    faster-whisper などの依存が重いため）。別にインストールしてください。見つからなければ、音声を取る前に止めます。
+  - 取得データには、認識結果を字幕と同じ形式に直した `captions.<言語>.json3` に加え、tkn-audio-transcriber の
+    区間データ（`transcription.jsonl`）と manifest（`transcription.manifest.json`）を入れます。音声は保存せず、
+    作業フォルダ（`~/.cache/youtube_note_pipeline/audio/<動画ID>/`）ごと、保存の後に消します。失敗したときは残し、
+    次の実行でダウンロード済みの音声を使います。
+  - 出どころを記録します。取得データの `manifest.json` は `schema_version` `1.1` で、`caption.kind: transcribed`・
+    `caption.source_kind: audio_transcription` と、ツール・版・プロファイル・モデル・音声の形式を持つ `transcription` を記録します。
+    文字起こしノートには、任意の項目 `transcriptSource: speech-recognition` と `transcriber` を書き、本文の先頭に注記を置きます。
+    ノートの `schemaVersion` は `1.0` のままです。要約ノートの形は変わりません（出どころは参照先の文字起こしノートで分かります）。
+    `list` の各項目には `capture.transcript_source`（`captions` / `speech_recognition`）が加わります。
+  - 要約を作るとき、音声認識から作った本文なら、生成AIへの入力に、数字・固有名詞などに聞き取りの誤りがありうることを
+    1行で伝えます。要約プロファイル（`prompt.md`）は変えないため、既存の要約は再生成されません。
+  - 同じ動画をもう一度 `ingest` しても、同じプロファイル・言語の音声認識の取得データがあれば、音声を取り直しません。
+    `--refresh` のときだけ取り直します。
+- 設定ファイルの形式を `2.1.0` にし、`audio_transcription` の節を足しました。`2.0.x` の設定ファイルもそのまま読めます
+  （`audio_transcription` も書けます）。書き換えは要りません。
+
+### 修正
+
+- 文字起こしノートの段落で、数字に挟まれた `.`（`22.9%` など）を文末と見なさないようにしました。これまでは、
+  字幕の区切りによって小数点の前後が別の段落に分かれることがありました。既存の文字起こしノートは、本文の文字の並びで検証するため、
+  そのまま有効です（作り直しは起きません）。作り直したときだけ、段落の切れ目が変わることがあります。
+- 音声認識の結果は句読点が少ないため、区間の境目も文の境目として扱います。長い文を文字数で切って時刻を按分すると、
+  段落の時刻が実際とずれ、前後が逆転することがあったためです。字幕から作る段落の区切りは、上の小数点のほかは変わりません。
+
 ### 変更（互換性なし）
 
 - 設定ファイルの形式を `2.0.0` にし、後に作った tkn_img_note などの CLI と同じ

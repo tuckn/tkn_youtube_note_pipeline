@@ -175,7 +175,7 @@ def test_removed_settings_are_rejected(isolated, data):
 def test_configuration_1_0_0_names_the_new_keys(isolated):
     _, user = isolated
     write(user, {"schema_version": "1.0.0", "raw_root": "raw"})
-    with pytest.raises(ValueError, match="2.0.0") as raised:
+    with pytest.raises(ValueError, match="2.1.0") as raised:
         resolve_config()
     message = str(raised.value)
     assert str(user) in message
@@ -183,7 +183,7 @@ def test_configuration_1_0_0_names_the_new_keys(isolated):
         assert key in message
 
 
-@pytest.mark.parametrize("version", [None, "99.0.0", 2, "2.1.0", "2.0"])
+@pytest.mark.parametrize("version", [None, "99.0.0", 2, "2.2.0", "3.0.0", "2.0"])
 def test_unsupported_schema_version_is_rejected(isolated, version):
     _, user = isolated
     user.write_text(json.dumps({"schema_version": version}), encoding="utf-8")
@@ -221,7 +221,8 @@ def test_packaged_example_and_public_settings_roundtrip(isolated, monkeypatch):
     text = template.read_text(encoding="utf-8")
     parsed = yaml.safe_load(text)
     assert next(iter(parsed)) == "schema_version"
-    assert parsed["schema_version"] == "2.0.0"
+    assert parsed["schema_version"] == "2.1.0"
+    assert parsed["audio_transcription"]["enabled"] is False
     user.write_text(text, encoding="utf-8")
     resolved = resolve_config()
     config = resolved.config

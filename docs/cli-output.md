@@ -67,6 +67,21 @@ or the process is forcibly terminated. Completed writes are not rolled back by
 interruption. No result-only option enables/disables acquisition, AI, report
 creation, or other application side effects.
 
+## Speech recognition fields
+
+`ingest` and `acquire` accept `--transcribe-audio`, `--no-transcribe-audio` and
+`--allow-cloud-upload`. These options select behavior, not output format. A dry-run
+adds `details.audio_transcription` (`enabled`, `condition`, `profile`, `mode`,
+`language`, `max_duration_seconds`, `cloud_upload_approval_required`,
+`cloud_upload_approved`, `executable`, `executable_found`); it does not run
+tkn-audio-transcriber. A successful acquisition stage adds
+`details.transcript_source` (`captions` or `speech_recognition`); a speech
+recognition capture also adds `details.transcription` (`tool`, `tool_version`,
+`profile`, `mode`, `provider`, `model`, `language`). `build-source` and
+`build-summary` stage details add `transcript_source`, and `list` items add
+`capture.transcript_source`. Failed speech recognition keeps the acquisition
+contract: `stages[].details.error` starts with `speech recognition failed:`.
+
 ## Detail level and migration plans
 
 Only `migrate-notes --dry-run` condenses `unchanged` and `skipped` items by default.

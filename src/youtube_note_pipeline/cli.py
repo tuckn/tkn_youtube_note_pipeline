@@ -121,6 +121,24 @@ def _common(parser: argparse.ArgumentParser) -> None:
     _result_options(parser)
 
 
+def _transcription_options(parser: argparse.ArgumentParser) -> None:
+    switch = parser.add_mutually_exclusive_group()
+    switch.add_argument(
+        "--transcribe-audio", dest="transcribe_audio", action="store_true", default=None,
+        help="when no caption track is allowed, download the audio and transcribe it with "
+        "tkn-audio-transcriber (overrides audio_transcription.enabled)",
+    )
+    switch.add_argument(
+        "--no-transcribe-audio", dest="transcribe_audio", action="store_false",
+        help="never fall back to speech recognition in this run",
+    )
+    parser.add_argument(
+        "--allow-cloud-upload", action="store_true", default=None,
+        help="approve uploading the audio for a cloud/NAME transcription profile in this run "
+        "only; cannot be saved in config",
+    )
+
+
 def _verbosity(parser: argparse.ArgumentParser) -> None:
     verbosity = parser.add_mutually_exclusive_group()
     verbosity.add_argument(
@@ -184,11 +202,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="overwrite existing source and summary notes with regenerated content",
     )
+    _transcription_options(ingest_parser)
     _common(ingest_parser)
 
     acquire_parser = subparsers.add_parser("acquire", help="capture metadata and captions")
     acquire_parser.add_argument("video_url")
     acquire_parser.add_argument("--refresh", action="store_true")
+    _transcription_options(acquire_parser)
     _common(acquire_parser)
 
     import_parser = subparsers.add_parser("import-raw", help="import external acquisition JSON")
@@ -282,6 +302,8 @@ def _resolved(args: argparse.Namespace) -> Any:
             "provider_timeout_seconds",
             "prompt_profile",
             "state_dir",
+            "transcribe_audio",
+            "allow_cloud_upload",
         )
     }
     return resolve_config(

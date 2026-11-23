@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shutil
 import tempfile
@@ -12,17 +13,23 @@ from typing import Any
 
 from youtube_note_pipeline import __version__
 from youtube_note_pipeline.captions import parse_json3, select_caption
-from youtube_note_pipeline.config import user_cache_root
+from youtube_note_pipeline.config import AudioTranscription, user_cache_root
 from youtube_note_pipeline.io import sha256_bytes
 from youtube_note_pipeline.models import (
     ArtifactDigest,
     CaptionSelection,
     RawCaptureManifest,
+    TranscriptionProvenance,
     VideoSource,
 )
 from youtube_note_pipeline.thumbnails import resolve_thumbnail_url, standard_thumbnail_url
 
+logger = logging.getLogger(__name__)
+
 VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
+NO_CAPTION_ERROR = "No allowed complete caption track was available"
+TRANSCRIPTION_SEGMENTS = "transcription.jsonl"
+TRANSCRIPTION_MANIFEST = "transcription.manifest.json"
 
 
 def _youtube_dl_options() -> dict[str, Any]:
@@ -102,15 +109,29 @@ def _write_capture(
     refresh: bool,
     dry_run: bool = False,
     thumbnail_url: str | None = None,
+    transcription: tuple[TranscriptionProvenance, bytes, bytes] | None = None,
 ) -> Path:
     source = video_source(info, canonical_url, thumbnail_url)
     metadata_data = json.dumps(info, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
     artifacts = {"metadata": _artifact("metadata.info.json", metadata_data)}
+    files = {"metadata.info.json": metadata_data}
     if caption_data is not None and selection is not None:
         parse_json3(caption_data)
         caption_name = f"captions.{selection.language}.json3"
         artifacts["captions"] = _artifact(caption_name, caption_data)
+        files[caption_name] = caption_data
+    provenance = None
+    if transcription is not None:
+        provenance, segments, transcriber_manifest = transcription
+        for name, filename, data in (
+            ("transcription_segments", TRANSCRIPTION_SEGMENTS, segments),
+            ("transcription_manifest", TRANSCRIPTION_MANIFEST, transcriber_manifest),
+        ):
+            artifacts[name] = _artifact(filename, data)
+            files[filename] = data
     manifest = RawCaptureManifest(
+        # 1.1 adds the speech recognition provenance; caption captures keep 1.0 unchanged.
+        schema_version="1.1" if provenance else "1.0",
         status="failure" if error else "success",
         captured_at=captured_at,
         tool_version=__version__,
@@ -119,6 +140,7 @@ def _write_capture(
         artifacts=artifacts,
         acquisition_result="failed" if error else "captured",
         error=error,
+        transcription=provenance,
     )
     video_root = raw_root / source.video_id
     if not refresh and not error and video_root.exists():
@@ -147,11 +169,14 @@ def _write_capture(
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix=".capture-", dir=target.parent))
     try:
-        (temporary / "metadata.info.json").write_bytes(metadata_data)
-        if caption_data is not None and selection is not None:
-            (temporary / f"captions.{selection.language}.json3").write_bytes(caption_data)
+        for filename, data in files.items():
+            (temporary / filename).write_bytes(data)
         (temporary / "manifest.json").write_text(
-            manifest.model_dump_json(indent=2), encoding="utf-8", newline="\n"
+            manifest.model_dump_json(
+                indent=2, exclude=None if provenance else {"transcription"},
+            ),
+            encoding="utf-8",
+            newline="\n",
         )
         temporary.replace(target)
     except Exception:
@@ -173,11 +198,87 @@ def _download_caption(ydl: Any, info: dict[str, Any], track: dict[str, Any]) -> 
         return target.read_bytes()
 
 
+def _previous_transcription(
+    video_root: Path, profile: str, language: str | None,
+) -> tuple[RawCaptureManifest, Path] | None:
+    """The newest valid speech recognition capture made with the same settings."""
+    from youtube_note_pipeline.validation import validate_manifest
+
+    if not video_root.is_dir():
+        return None
+    for path in sorted(video_root.glob("*/manifest.json"), reverse=True):
+        try:
+            manifest = RawCaptureManifest.model_validate_json(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            continue
+        record = manifest.transcription
+        if (
+            manifest.status == "success"
+            and manifest.is_transcribed
+            and record is not None
+            and record.profile == profile
+            and record.language == language
+            and not validate_manifest(path)
+        ):
+            return manifest, path
+    return None
+
+
+def _acquire_transcription(
+    info: dict[str, Any],
+    canonical_url: str,
+    raw_root: Path,
+    options: AudioTranscription,
+    allow_cloud_upload: bool,
+    captured_at: datetime,
+    refresh: bool,
+) -> Path:
+    from youtube_note_pipeline import audio_transcription
+
+    video_id = str(info["id"])
+    language = audio_transcription.resolved_language(options, info)
+    previous = None if refresh else _previous_transcription(
+        raw_root / video_id, options.profile, language,
+    )
+    directory = audio_transcription.work_directory(video_id)
+    if previous is not None:
+        manifest, path = previous
+        assert manifest.caption is not None and manifest.transcription is not None
+        logger.info("Reusing the earlier speech recognition result: %s", path)
+        selection = manifest.caption
+        caption_data = (path.parent / manifest.artifacts["captions"].filename).read_bytes()
+        record = (
+            manifest.transcription,
+            (path.parent / TRANSCRIPTION_SEGMENTS).read_bytes(),
+            (path.parent / TRANSCRIPTION_MANIFEST).read_bytes(),
+        )
+    else:
+        result = audio_transcription.transcribe(info, options, allow_cloud_upload, directory)
+        parse_json3(result.captions)
+        selection = CaptionSelection(
+            language=result.provenance.language or "und",
+            kind="transcribed",
+            source_kind="audio_transcription",
+        )
+        caption_data = result.captions
+        record = (result.provenance, result.segments, result.manifest)
+    thumbnail_url = resolve_thumbnail_url(video_id)
+    manifest_path = _write_capture(
+        raw_root, info, canonical_url, caption_data, selection, None, captured_at, refresh,
+        thumbnail_url=thumbnail_url, transcription=record,
+    )
+    # The capture keeps the segments and the transcriber manifest; the audio is not kept.
+    shutil.rmtree(directory, ignore_errors=True)
+    return manifest_path
+
+
 def acquire(
     url: str,
     raw_root: Path,
     fallback_languages: list[str],
     refresh: bool = False,
+    transcription: AudioTranscription | None = None,
+    allow_cloud_upload: bool = False,
 ) -> Path:
     video_id, canonical_url = canonical_video_url(url)
     captured_at = datetime.now().astimezone()
@@ -201,19 +302,24 @@ def acquire(
             info = candidate
             stage = "captions"
             selected = select_caption(info, fallback_languages)
-            if selected is None:
-                return _write_capture(
-                    raw_root,
-                    info,
-                    canonical_url,
-                    None,
-                    None,
-                    "No allowed complete caption track was available",
-                    captured_at,
-                    refresh,
+            if selected is not None:
+                selection, track = selected
+                caption_data = _download_caption(ydl, info, track)
+        if selected is None:
+            if transcription is None or not transcription.enabled:
+                hint = (
+                    "; rerun with --transcribe-audio to transcribe the audio with "
+                    "tkn-audio-transcriber"
                 )
-            selection, track = selected
-            caption_data = _download_caption(ydl, info, track)
+                return _write_capture(
+                    raw_root, info, canonical_url, None, None, NO_CAPTION_ERROR + hint,
+                    captured_at, refresh,
+                )
+            stage = "speech recognition"
+            return _acquire_transcription(
+                info, canonical_url, raw_root, transcription, allow_cloud_upload,
+                captured_at, refresh,
+            )
         stage = "caption validation"
         parse_json3(caption_data)
         thumbnail_url = resolve_thumbnail_url(video_id)
@@ -223,7 +329,9 @@ def acquire(
             thumbnail_url=thumbnail_url,
         )
     except Exception as exc:
-        error = f"{stage} acquisition failed: {exc}"
+        error = f"{stage} failed: {exc}" if stage == "speech recognition" else (
+            f"{stage} acquisition failed: {exc}"
+        )
         if re.search(r"HTTP (?:Error )?429\b", str(exc), re.IGNORECASE):
             error += (
                 "; YouTube rate-limited this request. Wait before retrying; "

@@ -27,9 +27,35 @@ class VideoSource(StrictModel):
 
 class CaptionSelection(StrictModel):
     language: str
-    kind: Literal["manual", "automatic", "fallback"]
-    source_kind: Literal["subtitles", "automatic_captions", "import"]
+    kind: Literal["manual", "automatic", "fallback", "transcribed"]
+    source_kind: Literal["subtitles", "automatic_captions", "import", "audio_transcription"]
     ext: str = "json3"
+
+
+class AudioDownload(StrictModel):
+    """The YouTube audio stream that was transcribed; the file itself is not kept."""
+
+    format_id: str | None = None
+    ext: str
+    sha256: str
+    bytes: int
+
+
+class TranscriptionProvenance(StrictModel):
+    """Which speech recognition produced captions that YouTube did not provide."""
+
+    tool: str
+    tool_version: str | None = None
+    profile: str
+    mode: Literal["local", "cloud"]
+    provider: str | None = None
+    model: str | None = None
+    language: str | None = None
+    audio: AudioDownload
+
+    def description(self) -> str:
+        parts = [self.tool, self.tool_version, self.profile, self.provider, self.model]
+        return " ".join(part for part in parts if part)
 
 
 class ArtifactDigest(StrictModel):
@@ -48,6 +74,12 @@ class RawCaptureManifest(StrictModel):
     artifacts: dict[str, ArtifactDigest] = Field(default_factory=dict)
     acquisition_result: str
     error: str | None = None
+    # Present only for captures whose captions came from speech recognition (schema 1.1).
+    transcription: TranscriptionProvenance | None = None
+
+    @property
+    def is_transcribed(self) -> bool:
+        return self.caption is not None and self.caption.source_kind == "audio_transcription"
 
 
 class TranscriptSegment(StrictModel):
@@ -68,3 +100,4 @@ class SummaryRequest(StrictModel):
     transcript: str
     prompt_version: str
     input_hash: str
+    transcript_source: Literal["captions", "speech_recognition"] = "captions"

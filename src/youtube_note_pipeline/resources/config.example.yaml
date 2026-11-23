@@ -1,4 +1,4 @@
-schema_version: "2.0.0"
+schema_version: "2.1.0"
 
 # Relative paths are relative to this configuration file; ~ is the home folder.
 # Windows paths use single quotes, e.g. 'C:\path\to\notes'.
@@ -31,6 +31,19 @@ sources:
 fallback_languages: []
 
 state_dir: null  # null: ~/.tkn/youtube_note_pipeline/state. Run reports go to reports/ below it.
+
+# Speech recognition for videos that have no allowed caption track.
+# The audio is downloaded and transcribed by tkn-audio-transcriber (installed separately).
+# Turn it on for one run with --transcribe-audio, or off with --no-transcribe-audio.
+audio_transcription:
+  enabled: false
+  executable: tkn-audio-transcriber  # A command on PATH or a path to the executable.
+  config: null  # tkn-audio-transcriber's own config file; null: its user configuration.
+  # Always local/NAME or cloud/NAME. cloud/ profiles upload the audio and need
+  # --allow-cloud-upload on each run; that approval cannot be saved here.
+  profile: local/local-small
+  language: null  # null: the language in the video metadata, e.g. ja.
+  max_duration_seconds: 7200  # Longer videos (or an unknown length) are not downloaded.
 
 # Generative AI connection settings live in this file. No GenAI Bridge config is read.
 # CLI providers use their existing login; tokens/passwords do not belong here.

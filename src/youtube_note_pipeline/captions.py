@@ -152,32 +152,49 @@ def _join(left: str, right: str) -> str:
     return f"{left}{separator}{right}"
 
 
-def _sentences(segments: list[TranscriptSegment]) -> list[TranscriptSegment]:
+def _sentences(
+    segments: list[TranscriptSegment], segment_breaks: bool = False,
+) -> list[TranscriptSegment]:
+    """Split text into sentences at sentence-ending marks.
+
+    A period between digits (22.9%) is a decimal point, even across segments. With
+    segment_breaks, every segment end is also a sentence end: speech recognition output
+    has few punctuation marks, and its segment starts are the only measured timestamps.
+    """
     result: list[TranscriptSegment] = []
     buffer = ""
     start: int | None = None
     end = 0
     pending_end = False
+    # The pending end is a period right after a digit; a following digit continues it.
+    decimal_candidate = False
 
     def flush() -> None:
-        nonlocal buffer, start, end, pending_end
+        nonlocal buffer, start, end, pending_end, decimal_candidate
         text = buffer.strip()
         if text and start is not None:
             result.append(TranscriptSegment(start_ms=start, end_ms=end, text=text))
-        buffer, start, end, pending_end = "", None, 0, False
+        buffer, start, end, pending_end, decimal_candidate = "", None, 0, False, False
 
     for segment in segments:
         if buffer and re.search(r"[A-Za-z0-9]$", buffer) and re.match(r"[A-Za-z0-9]", segment.text):
             buffer += " "
         for character in segment.text:
             if pending_end and character not in SENTENCE_CLOSERS:
-                flush()
+                if decimal_candidate and character.isdigit():
+                    pending_end = decimal_candidate = False
+                else:
+                    flush()
             if start is None:
                 start = segment.start_ms
             end = max(end, segment.end_ms)
-            buffer += character
             if character in SENTENCE_ENDINGS:
                 pending_end = True
+                decimal_candidate = character == "." and buffer[-1:].isdigit()
+            buffer += character
+        if segment_breaks and buffer.strip() and not pending_end:
+            pending_end = True
+            decimal_candidate = False
     flush()
     return result
 
@@ -215,11 +232,15 @@ def _split_long_segment(segment: TranscriptSegment) -> list[TranscriptSegment]:
     ]
 
 
-def group_segments(segments: list[TranscriptSegment]) -> list[TranscriptSegment]:
+def group_segments(
+    segments: list[TranscriptSegment], segment_breaks: bool = False,
+) -> list[TranscriptSegment]:
     grouped: list[TranscriptSegment] = []
     current: TranscriptSegment | None = None
     sentences = (
-        chunk for sentence in _sentences(segments) for chunk in _split_long_segment(sentence)
+        chunk
+        for sentence in _sentences(segments, segment_breaks)
+        for chunk in _split_long_segment(sentence)
     )
     for sentence in sentences:
         if current:
@@ -248,9 +269,10 @@ def timestamp(milliseconds: int) -> str:
     return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
 
 
-def render_transcript(segments: list[TranscriptSegment]) -> str:
+def render_transcript(segments: list[TranscriptSegment], segment_breaks: bool = False) -> str:
     return "\n\n".join(
-        f"**{timestamp(item.start_ms)}** · {item.text}" for item in group_segments(segments)
+        f"**{timestamp(item.start_ms)}** · {item.text}"
+        for item in group_segments(segments, segment_breaks)
     )
 
 

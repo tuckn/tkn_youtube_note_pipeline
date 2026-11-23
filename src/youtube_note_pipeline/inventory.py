@@ -119,6 +119,9 @@ def build_inventory(
                     "captured_at": manifest.captured_at.isoformat(),
                     "capture_count": len(ordered),
                     "language": manifest.caption.language if manifest.caption else None,
+                    "transcript_source": (
+                        "speech_recognition" if manifest.is_transcribed else "captions"
+                    ),
                     "manifest_path": str(manifest_path),
                     "captions_path": str(caption_path),
                     "captions_available": caption_path.is_file(),
