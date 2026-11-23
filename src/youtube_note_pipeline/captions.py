@@ -16,6 +16,8 @@ SENTENCE_CLOSERS = frozenset("」』）)]\"'")
 TARGET_CHARS = 140
 MAX_SPAN_SECONDS = 35
 MAX_PARAGRAPH_CHARS = 220
+# A number split across caption segments ("22." + "9%") has no pause between the segments.
+DECIMAL_JOIN_GAP_MS = 1000
 TRANSCRIPT_LINE = re.compile(
     r"(?m)^\*\*(?P<timestamp>(?:\d+:)?\d{1,2}:\d{2})\*\* · (?P<text>\S.*)$"
 )
@@ -157,7 +159,8 @@ def _sentences(
 ) -> list[TranscriptSegment]:
     """Split text into sentences at sentence-ending marks.
 
-    A period between digits (22.9%) is a decimal point, even across segments. With
+    A period between digits (22.9%) is a decimal point, also across segments that follow
+    each other without a pause (at most DECIMAL_JOIN_GAP_MS). With
     segment_breaks, every segment end is also a sentence end: speech recognition output
     has few punctuation marks, and its segment starts are the only measured timestamps.
     """
@@ -177,6 +180,9 @@ def _sentences(
         buffer, start, end, pending_end, decimal_candidate = "", None, 0, False, False
 
     for segment in segments:
+        if decimal_candidate and segment.start_ms - end > DECIMAL_JOIN_GAP_MS:
+            # "2." and a later "3 more" are separate sentences, not 2.3.
+            decimal_candidate = False
         if buffer and re.search(r"[A-Za-z0-9]$", buffer) and re.match(r"[A-Za-z0-9]", segment.text):
             buffer += " "
         for character in segment.text:

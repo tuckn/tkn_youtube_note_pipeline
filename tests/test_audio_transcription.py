@@ -102,9 +102,30 @@ def transcriber(monkeypatch, tmp_path):
     state = SimpleNamespace(
         calls=[], executable=executable, returncode=0, error=None, segments=SEGMENTS,
         planned_profile=None, recorded_profile=None, unchanged=False, audio_duration=12.0,
+        config_calls=[], locale="ja-JP", config_error=None,
     )
 
+    def config_list(arguments, cwd):
+        state.config_calls.append(SimpleNamespace(arguments=list(arguments), cwd=Path(cwd)))
+        profile = arguments[arguments.index("--profile") + 1]
+        mode, name = profile.split("/")
+        if state.config_error:
+            payload = {"status": "failed", "error": {"message": state.config_error}}
+            return SimpleNamespace(returncode=2, stdout=json.dumps(payload).encode())
+        values = {"provider": "faster-whisper", "model": "large-v3", "language": "ja",
+                  "device": "cuda", "output_dir": str(cwd)}
+        if mode == "cloud":
+            values = {"provider": "azure-speech-fast", "azure_speech_locale": state.locale}
+        payload = {"active_mode": mode, "active_profile": name,
+                   "values": {key: {"value": value, "source": "test"}
+                              for key, value in values.items()}}
+        return SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode())
+
     def run(arguments, cwd, stdout, env, check):
+        if "transcribe" not in arguments:
+            assert arguments[1:5] == ["--json", "--quiet", "config", "list"]
+            return config_list(arguments, cwd)
+        assert "--no-keep-working-files" in arguments
         state.calls.append(SimpleNamespace(arguments=list(arguments), cwd=Path(cwd), env=env))
         profile = arguments[arguments.index("--profile") + 1]
         mode = profile.split("/")[0]
@@ -135,7 +156,7 @@ def transcriber(monkeypatch, tmp_path):
         recorded = {"mode": mode, "profile": state.recorded_profile or profile}
         settings = {}
         if mode == "cloud":
-            recorded["locale"] = "ja-JP"
+            recorded["locale"] = state.locale
         else:
             language = arguments.index("--language") + 1 if "--language" in arguments else None
             settings["language"] = arguments[language] if language else "ja"
@@ -183,6 +204,9 @@ def test_video_without_captions_is_transcribed_into_a_valid_capture(
         "tool": "tkn-audio-transcriber", "tool_version": "0.18.0", "profile": "local/gpu-quality",
         "mode": "local", "provider": "faster-whisper", "model": "large-v3",
         "requested_language": "ja", "language": "ja", "audio_duration_seconds": 12.0,
+        # Only settings that change the text; device and folders are left out.
+        "recognition_settings": {"provider": "faster-whisper", "model": "large-v3",
+                                 "language": "ja"},
         "audio": {"format_id": "140", "ext": "m4a", "sha256": "a" * 64, "bytes": 5},
     }
     assert validate_manifest(manifest_path) == []
@@ -649,10 +673,20 @@ def test_speech_recognition_is_checked_against_the_audio_length(
     source = build_source(manifest_path, tmp_path / "source")
     assert validate_source_against_manifest(source.path, manifest_path) == []
 
+    # A truncated audio download is a failure, and its files are not reused.
     transcriber.audio_duration = 100.0
-    short = acquire(URL, tmp_path / "raw", [], refresh=True, transcription=options(transcriber))
+    short = read(acquire(
+        URL, tmp_path / "raw", [], refresh=True, transcription=options(transcriber),
+    ))
+    assert short["status"] == "failure"
+    assert "transcribed audio ends too far before video end (gap=300.0s)" in short["error"]
+    assert not (tmp_path / "cache" / "audio" / "TESTVID0001").exists()
+
+    manifest = read(manifest_path)
+    manifest["transcription"]["audio_duration_seconds"] = 100.0
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     assert "transcribed audio ends too far before video end (gap=300.0s)" in (
-        validate_manifest(short)
+        validate_manifest(manifest_path)
     )
 
 
@@ -674,3 +708,42 @@ def test_overlapping_recognized_segments_keep_timestamps_in_order():
     starts = [item.start_ms for item in group_segments(segments, segment_breaks=True)]
     assert starts == sorted(starts)
     assert max(starts) == 20000
+
+
+def test_changed_profile_settings_are_not_hidden_by_an_old_capture(
+    tmp_path, youtube, transcriber,
+):
+    cloud = options(transcriber, profile="cloud/azure-ja")
+    first = acquire(URL, tmp_path / "raw", [], transcription=cloud, allow_cloud_upload=True)
+    assert acquire(URL, tmp_path / "raw", [], transcription=cloud) == first
+    assert len(transcriber.calls) == 2  # Reused without upload approval or recognition.
+
+    transcriber.locale = "en-US"
+    changed = acquire(URL, tmp_path / "raw", [], transcription=cloud, allow_cloud_upload=True)
+    assert changed != first
+    assert read(changed)["transcription"]["recognition_settings"]["azure_speech_locale"] == (
+        "en-US"
+    )
+    assert len(transcriber.calls) == 4
+
+
+def test_unknown_profile_is_reported_before_download(tmp_path, youtube, transcriber):
+    transcriber.config_error = "unknown profile local/gpu-quality"
+    manifest = read(acquire(URL, tmp_path / "raw", [], transcription=options(transcriber)))
+    assert manifest["error"] == (
+        "speech recognition failed: tkn-audio-transcriber exited with 2: "
+        "unknown profile local/gpu-quality"
+    )
+    assert youtube.audio_calls == [] and transcriber.calls == []
+    assert transcriber.config_calls[0].cwd == tmp_path / "cache" / "audio" / "TESTVID0001"
+
+
+def test_decimal_point_needs_segments_without_a_pause():
+    segments = [
+        TranscriptSegment(start_ms=0, end_ms=2000, text="Set the dial to 2."),
+        TranscriptSegment(start_ms=120000, end_ms=122000, text="3 more adjustments."),
+    ]
+    assert [item.text for item in group_segments(segments)] == [
+        "Set the dial to 2.", "3 more adjustments.",
+    ]
+    assert [item.start_ms for item in group_segments(segments)] == [0, 120000]

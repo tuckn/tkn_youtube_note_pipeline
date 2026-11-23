@@ -26,6 +26,15 @@ logger = logging.getLogger(__name__)
 TRANSCRIBER_TOOL = "tkn-audio-transcriber"
 AUDIO_FORMAT = "bestaudio[ext=m4a]/bestaudio"
 _AUDIO_RECORD = "audio.json"
+# Same allowance as the caption tail check: silence or music after the last speech.
+MAX_AUDIO_GAP_SECONDS = 120
+# tkn-audio-transcriber settings (config list values) that change the recognized text.
+_RECOGNITION_SETTINGS = (
+    "provider", "model", "language", "beam_size", "compute_type", "chunk_seconds",
+    "azure_speech_api_version", "azure_speech_locale", "azure_speech_diarization_enabled",
+    "azure_speech_max_speakers", "azure_speech_phrases", "azure_speech_phrase_files",
+    "azure_speech_profanity_filter_mode",
+)
 
 
 class TranscriptionError(RuntimeError):
@@ -66,10 +75,62 @@ def resolved_language(options: AudioTranscription, info: dict[str, Any]) -> str 
     return str(language).replace("_", "-").split("-")[0].lower() or None
 
 
+def require_executable(options: AudioTranscription) -> str:
+    executable = find_executable(options.executable)
+    if executable is None:
+        raise TranscriptionError(
+            f"{options.executable} was not found; install tkn-audio-transcriber or set "
+            "audio_transcription.executable"
+        )
+    return executable
+
+
+def recognition_settings(
+    executable: str, options: AudioTranscription, directory: Path, language: str | None,
+) -> dict[str, Any]:
+    """The profile's settings that change the recognized text, read without any audio.
+
+    A saved result is reused only while these match, so editing the profile (its model
+    or locale, say) in tkn-audio-transcriber's config is not hidden by an old capture.
+    """
+    arguments = [executable, "--json", "--quiet", "config", "list", "--profile", options.profile]
+    if options.config:
+        arguments += ["--config", options.config]
+    directory.mkdir(parents=True, exist_ok=True)
+    payload = _invoke(arguments, directory)
+    if f"{payload.get('active_mode')}/{payload.get('active_profile')}" != options.profile:
+        raise TranscriptionError(
+            f"tkn-audio-transcriber resolved {payload.get('active_mode')}/"
+            f"{payload.get('active_profile')} instead of audio_transcription.profile "
+            f"{options.profile}"
+        )
+    values = payload.get("values")
+    if not isinstance(values, dict):
+        raise TranscriptionError("tkn-audio-transcriber config list did not report values")
+    settings = {
+        key: values[key].get("value")
+        for key in _RECOGNITION_SETTINGS
+        if isinstance(values.get(key), dict)
+    }
+    if language:
+        settings["language"] = language
+    return settings
+
+
+def coverage_error(video_seconds: float | None, audio_seconds: float | None) -> str | None:
+    """Recognized audio must reach the end of the video, give or take trailing silence."""
+    if video_seconds is None or audio_seconds is None:
+        return None
+    gap = video_seconds - audio_seconds
+    if gap <= MAX_AUDIO_GAP_SECONDS:
+        return None
+    return f"transcribed audio ends too far before video end (gap={gap:.1f}s)"
+
+
 def check_before_download(
     options: AudioTranscription, info: dict[str, Any], allow_cloud_upload: bool,
-) -> str:
-    """Refuse before any audio is downloaded; return the transcriber executable."""
+) -> None:
+    """Refuse before any audio is downloaded."""
     if options.mode == "cloud" and not allow_cloud_upload:
         raise TranscriptionError(
             f"audio_transcription.profile {options.profile} uploads audio to a cloud service; "
@@ -86,13 +147,6 @@ def check_before_download(
             f"the video is {float(duration):.0f} seconds long, longer than "
             f"audio_transcription.max_duration_seconds ({options.max_duration_seconds})"
         )
-    executable = find_executable(options.executable)
-    if executable is None:
-        raise TranscriptionError(
-            f"{options.executable} was not found; install tkn-audio-transcriber or set "
-            "audio_transcription.executable"
-        )
-    return executable
 
 
 def _downloaded_audio(directory: Path) -> tuple[Path, AudioDownload] | None:
@@ -244,6 +298,8 @@ def run_transcriber(
     arguments = [
         executable, "--json", *_verbosity(), "transcribe", str(audio_path),
         "--output-dir", str(directory / "transcripts"), "--profile", options.profile,
+        # Its working WAV/FLAC copies live in its own state folder; never keep them.
+        "--no-keep-working-files",
     ]
     if language:
         arguments += ["--language", language]
@@ -293,9 +349,11 @@ def transcribe(
     options: AudioTranscription,
     allow_cloud_upload: bool,
     directory: Path,
+    executable: str,
+    settings_snapshot: dict[str, Any],
 ) -> TranscriptionResult:
     """Download the audio and recognize it; the work folder is kept for a retry."""
-    executable = check_before_download(options, info, allow_cloud_upload)
+    check_before_download(options, info, allow_cloud_upload)
     language = resolved_language(options, info)
     audio_path, audio = download_audio(info, directory)
     segments, manifest_bytes, manifest = run_transcriber(
@@ -320,8 +378,18 @@ def transcribe(
         requested_language=language,
         language=str(effective) if effective else None,
         audio_duration_seconds=float(duration) if isinstance(duration, int | float) else None,
+        recognition_settings=settings_snapshot,
         audio=audio,
     )
+    video_duration = info.get("duration")
+    error = coverage_error(
+        float(video_duration) if video_duration is not None else None,
+        provenance.audio_duration_seconds,
+    )
+    if error:
+        # A truncated download would be reused by the next run; discard the work files.
+        shutil.rmtree(directory, ignore_errors=True)
+        raise TranscriptionError(error)
     return TranscriptionResult(
         captions=jsonl_to_json3(segments),
         segments=segments,

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -56,6 +56,9 @@ class TranscriptionProvenance(StrictModel):
     language: str | None = None
     # The length of the recognized audio, to check that it covers the whole video.
     audio_duration_seconds: float | None = None
+    # The profile settings that change the recognized text (tkn-audio-transcriber
+    # config list values); a capture is reused only while they are the same.
+    recognition_settings: dict[str, Any] = Field(default_factory=dict)
     audio: AudioDownload
 
     def description(self) -> str:

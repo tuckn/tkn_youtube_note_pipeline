@@ -199,9 +199,14 @@ def _download_caption(ydl: Any, info: dict[str, Any], track: dict[str, Any]) -> 
 
 
 def _previous_transcription(
-    video_root: Path, profile: str, language: str | None,
+    video_root: Path,
+    profile: str,
+    language: str | None,
+    settings: dict[str, Any],
+    video_duration: float | None,
 ) -> tuple[RawCaptureManifest, Path] | None:
     """The newest valid speech recognition capture made with the same settings."""
+    from youtube_note_pipeline.audio_transcription import coverage_error
     from youtube_note_pipeline.validation import validate_manifest
 
     if not video_root.is_dir():
@@ -218,6 +223,9 @@ def _previous_transcription(
             and record is not None
             and record.profile == profile
             and record.requested_language == language
+            and record.recognition_settings == settings
+            # The current video must still be covered, not only the one captured then.
+            and coverage_error(video_duration, record.audio_duration_seconds) is None
             and not validate_manifest(path)
         ):
             return manifest, path
@@ -237,13 +245,17 @@ def _acquire_transcription(
 
     video_id = str(info["id"])
     language = audio_transcription.resolved_language(options, info)
-    previous = None if refresh else _previous_transcription(
-        raw_root / video_id, options.profile, language,
-    )
     directory = audio_transcription.work_directory(video_id)
     if refresh:
         # --refresh downloads the audio again instead of reusing a failed run's files.
         _remove_work_directory(directory)
+    executable = audio_transcription.require_executable(options)
+    settings = audio_transcription.recognition_settings(executable, options, directory, language)
+    duration = info.get("duration")
+    previous = None if refresh else _previous_transcription(
+        raw_root / video_id, options.profile, language, settings,
+        float(duration) if duration is not None else None,
+    )
     if previous is not None:
         manifest, path = previous
         assert manifest.caption is not None and manifest.transcription is not None
@@ -256,7 +268,9 @@ def _acquire_transcription(
             (path.parent / TRANSCRIPTION_MANIFEST).read_bytes(),
         )
     else:
-        result = audio_transcription.transcribe(info, options, allow_cloud_upload, directory)
+        result = audio_transcription.transcribe(
+            info, options, allow_cloud_upload, directory, executable, settings,
+        )
         parse_json3(result.captions)
         selection = CaptionSelection(
             language=result.provenance.language or "und",

@@ -7,6 +7,7 @@ import re
 import uuid
 from pathlib import Path
 
+from youtube_note_pipeline.audio_transcription import coverage_error
 from youtube_note_pipeline.captions import parse_json3, validate_transcript
 from youtube_note_pipeline.contracts import NOTE_VERSIONS, summary_contract
 from youtube_note_pipeline.io import sha256_file
@@ -155,9 +156,6 @@ def _validate_frontmatter_order(text: str, expected: list[str], kind: str) -> li
     return errors
 
 
-# The longest silence or music after the last recognized speech that still counts as covered.
-MAX_TAIL_GAP_SECONDS = 120
-
 
 def caption_tail_reference(manifest: RawCaptureManifest) -> float | None:
     """The video length that the last caption is checked against.
@@ -194,16 +192,12 @@ def validate_manifest(path: Path) -> list[str]:
         for name in ("transcription_segments", "transcription_manifest"):
             if manifest.status == "success" and name not in manifest.artifacts:
                 errors.append(f"speech recognition capture is missing the {name} artifact")
-        record = manifest.transcription
-        video_duration = manifest.video.duration_seconds
-        if (
-            record is not None
-            and record.audio_duration_seconds is not None
-            and video_duration is not None
-            and video_duration - record.audio_duration_seconds > MAX_TAIL_GAP_SECONDS
-        ):
-            gap = video_duration - record.audio_duration_seconds
-            errors.append(f"transcribed audio ends too far before video end (gap={gap:.1f}s)")
+        if manifest.transcription is not None:
+            coverage = coverage_error(
+                manifest.video.duration_seconds, manifest.transcription.audio_duration_seconds,
+            )
+            if coverage:
+                errors.append(coverage)
     if manifest.status == "success":
         if not manifest.caption or "captions" not in manifest.artifacts:
             errors.append("successful manifest must contain a caption artifact")
