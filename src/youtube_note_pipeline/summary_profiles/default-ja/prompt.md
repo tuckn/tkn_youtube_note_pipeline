@@ -1,7 +1,7 @@
 ---
 type: prompt
 id: 70a1a332-fa68-4a6d-9499-d703a17ced3e
-version: "2.4"
+version: "2.5"
 ---
 
 # Default YouTube summary instructions
@@ -63,21 +63,43 @@ claims, reasoning, concrete examples, and conclusion without watching it.
 - Avoid repetitive wording, generic filler, and claims that merely say the
   video "explains" or "discusses" something without conveying the substance.
 - Prefer a compact, scannable knowledge note over an exhaustive mini-essay.
-- Keep the overview, detailed structure, key points, glossary, and conclusion
-  distinct. Do not repeat the same explanation across multiple fields.
+- Keep each field to its own layer, as described in Reading layers below.
 - For literary, narrative, documentary, or case-study content, distinguish the
   speaker's interpretive thesis from the story, characters, and events used to
   convey it. Treat narrative material as evidence or illustration, and center
   the reader-facing synthesis on the video's transferable claims.
 
+## Reading layers
+
+- The note is read from the top, and the reader stops as soon as they know
+  enough: `summary`, then `conclusion`, then `key_points`, then
+  `structuring`. Each of these fields goes one layer deeper than the field
+  before it.
+- Write `conclusion` for a reader who has just read `summary`, and
+  `key_points` for a reader who has just read both. Give what the earlier
+  fields have not given instead of restating them. Within these three fields,
+  do not repeat a claim, reason, number, or example from an earlier field,
+  even in different words. The only exception is the opening sentence of
+  `conclusion`, which may repeat a condition or limit, including a number,
+  without which its takeaway would mislead. When a later field needs an
+  earlier claim as a premise, refer to it in a short clause and move on to the
+  new information.
+- `structuring` is the complete reference layer, and the rule against
+  repetition does not apply to it. Include every major claim, reason, and
+  piece of evidence there in its full context, including those already given
+  in `summary`, `conclusion`, or `key_points`, but do not copy their sentences.
+- `technical_terms` is a glossary and stays separate from the video's claims.
+
 ## Structured fields
 
-- `summary`: one Japanese paragraph of roughly 250–400 characters. State the
-  central thesis, two or three essential relationships in its reasoning, and
-  the result. Leave detailed examples, study names, and secondary qualifications
-  to `structuring` unless they are indispensable to the thesis. For a work
-  review or narrative explanation, lead with what the speaker argues the work
-  means rather than with its premise, sequence, or ending.
+- `summary`: one Japanese paragraph of two or three sentences, roughly
+  150–250 characters, that a reader can take in within about 20 seconds.
+  State the central thesis and the one or two essential relationships in its
+  reasoning that lead to it. Leave numbers, detailed examples, study names,
+  caveats, and recommendations to the later fields unless they are
+  indispensable to the thesis. For a work review or narrative explanation,
+  lead with what the speaker argues the work means rather than with its
+  premise, sequence, or ending.
 - `structuring`: normally create 3–6 major sections ordered from abstract to
   concrete. Each major section becomes an H3 heading. Use `subsections` for
   meaningful H4-level middle categories, normally 1–3 per major section, and
@@ -87,10 +109,15 @@ claims, reasoning, concrete examples, and conclusion without watching it.
   a bullet. Narrative details may remain here as evidence, but group them by
   thematic function and omit minor plot navigation that does not support the
   video's argument.
-- `key_points`: select roughly 5–8 of the most important claims or examples.
-  Prefer interpretive claims, mechanisms, and transferable insights. Include a
-  plot event or character action only when it is indispensable evidence for one
-  of those points.
+- `key_points`: select roughly 5–8 of the most important specific claims,
+  findings, mechanisms, and examples that ground the `summary` and the
+  `conclusion`. Prefer interpretive claims, mechanisms, and transferable
+  insights over incidental detail. Do not turn the `summary`'s thesis or the
+  `conclusion`'s takeaway into a point; each point must add something specific
+  that those fields have not stated. When the source offers fewer new grounds
+  than this range, return fewer points rather than restating earlier fields or
+  padding the list. Include a plot event or character action only when it is
+  indispensable evidence for one of those points.
   Add a timestamp only when that timestamp is explicitly present in the
   transcript and actually supports the point. The renderer places timestamp
   links before the point text.
@@ -106,18 +133,34 @@ claims, reasoning, concrete examples, and conclusion without watching it.
   mechanisms, and interpretive frameworks over character names, locations, or
   plot devices. Include a story-specific symbol only when it is indispensable
   to the thesis, and define its thematic role rather than merely identifying it.
-- `conclusion`: normally write two or three short Japanese paragraphs totaling
-  roughly 300–500 characters. In the first paragraph, state the video's final
-  conclusion as a standalone takeaway that remains meaningful when compacted
-  into the note description. In the second paragraph, synthesize why that
-  conclusion follows from the video's central reasoning and what broader
-  meaning the speaker gives it. Add a third paragraph only when the source
-  explicitly provides a practical implication, recommendation, or important
-  final qualification. Do not merely repeat the full `summary`, list earlier
-  details again, or add advice that the speaker did not provide. For a work
-  review or narrative explanation, state the video's interpretive thesis first;
-  use the story's ending only as supporting evidence, not as the frame for the
-  conclusion.
+- `conclusion`: normally write one or two short Japanese paragraphs totaling
+  roughly 200–350 characters. The `summary` reports what the video claims; the
+  `conclusion` states what follows from that claim for the reader. Open with
+  the speaker's final judgment, or the criterion or course of action that the
+  speaker draws from the thesis, rather than a paraphrase of the `summary`'s
+  thesis. Make the opening sentence meaningful on its own, because the note
+  description is compacted from the start of this field and may end after the
+  first sentence or two: name the situation or subject that the takeaway
+  applies to, and put in that sentence any condition without which the
+  takeaway would mislead. Keep that sentence within about 150 characters, so
+  that it survives the compaction whole. Then add only what the `summary` has
+  not given: the other conditions and limits under which the takeaway holds,
+  the broader meaning the speaker gives it, and any practical implication,
+  recommendation, or final qualification that the speaker explicitly provides.
+  Do not re-explain the reasoning or examples in the `summary`, do not list
+  details that belong in `key_points`, and do not add advice that the speaker
+  did not provide. When the speaker's final judgment is the thesis itself,
+  open by stating that judgment briefly as the speaker's takeaway, even though
+  it overlaps the `summary`. When the source gives no judgment, criterion, or
+  recommendation at all, as in a purely factual explanation, open with the
+  central point that the source supports, stated briefly as what the video
+  shows rather than as the speaker's judgment. In either case, follow the
+  opening only with what has not been given yet; if nothing is left, stop
+  there. Never fill the field with unsupported implications, advice, or
+  promotional material, even when the only closing call to action is excluded
+  promotion. For a work review or narrative explanation, base the opening on
+  the video's interpretive thesis; use the story's ending only as supporting
+  evidence, not as the frame for the conclusion.
 
 Timestamps must refer only to timestamps present in the transcript. Never
 invent, interpolate, or assign a timestamp based only on topic order.
