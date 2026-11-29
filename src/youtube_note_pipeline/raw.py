@@ -430,7 +430,17 @@ def acquire(
             video_source(candidate, canonical_url)
             info = candidate
             stage = "captions"
-            selected = select_caption(info, fallback_languages)
+            transcribe_always = (
+                transcription is not None and transcription.enabled
+                and transcription.when == "always"
+            )
+            # With when: always, YouTube's captions are neither selected nor downloaded.
+            selected = None if transcribe_always else select_caption(info, fallback_languages)
+            if transcribe_always:
+                logger.info(
+                    "Transcribing the audio instead of YouTube captions "
+                    "(audio_transcription.when: always)"
+                )
             if selected is not None:
                 selection, track = selected
                 caption_data = _download_caption(ydl, info, track)

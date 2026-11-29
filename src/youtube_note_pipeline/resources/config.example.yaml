@@ -1,4 +1,4 @@
-schema_version: "2.1.0"
+schema_version: "2.2.0"
 
 # Relative paths are relative to this configuration file; ~ is the home folder.
 # Windows paths use single quotes, e.g. 'C:\path\to\notes'.
@@ -32,11 +32,15 @@ fallback_languages: []
 
 state_dir: null  # null: ~/.tkn/youtube_note_pipeline/state. Run reports go to reports/ below it.
 
-# Speech recognition for videos that have no allowed caption track.
+# Speech recognition instead of YouTube captions.
 # The audio is downloaded and transcribed by tkn-audio-transcriber (installed separately).
 # Turn it on for one run with --transcribe-audio, or off with --no-transcribe-audio.
+# --transcribe-audio-always uses it even when YouTube has captions, in that run only.
 audio_transcription:
   enabled: false
+  # no_captions: only for videos without an allowed caption track.
+  # always: for every video; YouTube's captions are then not downloaded.
+  when: no_captions
   executable: tkn-audio-transcriber  # A command on PATH or a path to the executable.
   config: null  # tkn-audio-transcriber's own config file; null: its user configuration.
   # Always local/NAME or cloud/NAME. cloud/ profiles upload the audio and need

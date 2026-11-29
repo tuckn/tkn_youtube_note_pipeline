@@ -47,6 +47,22 @@
     最後の発話の後に無音や音楽が長く続く動画でも、文字起こしノートを作れるようにするためです。
 - 設定ファイルの形式を `2.1.0` にし、`audio_transcription` の節を足しました。`2.0.x` の設定ファイルもそのまま読めます
   （`audio_transcription` も書けます）。書き換えは要りません。
+- 字幕のある動画でも、字幕の代わりに音声認識の結果を使えるようにしました。実行ごとの `--transcribe-audio-always`
+  （`ingest`・`acquire`）か、設定の `audio_transcription.when: always` で使います（既定の `no_captions` は、
+  これまでどおり選べる字幕が1つもない動画だけ）。YouTube の自動字幕は、聞き取れない語を文脈に合う別の語
+  （有名な作品名など）で埋めることがあり、文として自然なため、要約に入っても気づきにくいためです。
+  - 字幕は選ばず、ダウンロードもしません。音声認識に失敗しても、字幕には切り替えません。
+  - 取得データとノートへの出どころの記録、`cloud/` の送信の承認、動画の長さの上限、音声認識の結果の再利用は、
+    字幕のない動画と同じです。字幕から作った文字起こしノートがあるときは、`--force` で置き換えます。
+- その実行だけ音声認識のプロファイルを変える `--transcription-profile MODE/NAME`（`ingest`・`acquire`）を足しました。
+  これまでは、設定の `audio_transcription.profile` を書き換えるしかありませんでした。`cloud/NAME` には、
+  これまでどおり実行ごとの `--allow-cloud-upload` が要ります。音声認識が有効でない実行（`--transcribe-audio`・
+  `--transcribe-audio-always`・`audio_transcription.enabled: true` のどれもない）で付けると、止まります。
+  プロファイルが使われないまま、字幕で取り込まれるのを防ぐためです。
+- 設定ファイルの形式を `2.2.0` にし、`audio_transcription.when` を足しました。`2.0.x`・`2.1.x` の設定ファイルも
+  そのまま読めます（`when` も書けます）。書き換えは要りません。`config list` の `selected_from` には
+  `audio_transcription.when`・`audio_transcription.profile` の決定元が、`--dry-run` の `details.audio_transcription` には
+  `when` が加わりました。
 
 ### 修正
 

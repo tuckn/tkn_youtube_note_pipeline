@@ -12,7 +12,7 @@ import re
 from copy import deepcopy
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, get_args, get_origin
+from typing import Any, Literal, get_args, get_origin
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -26,9 +26,10 @@ from youtube_note_pipeline.summary_resources import (
 
 APP_DIRECTORY = "youtube_note_pipeline"
 DEFAULT_CONFIG_RESOURCE = "resources/config.example.yaml"
-CONFIG_SCHEMA_VERSION = "2.1.0"
-# 2.1.0 added audio_transcription; 2.0.x files remain valid as written.
-_SUPPORTED_SCHEMA_VERSION = re.compile(r"2\.[01]\.(0|[1-9]\d*)")
+CONFIG_SCHEMA_VERSION = "2.2.0"
+# 2.1.0 added audio_transcription and 2.2.0 audio_transcription.when; 2.0.x and 2.1.x
+# files remain valid as written.
+_SUPPORTED_SCHEMA_VERSION = re.compile(r"2\.[012]\.(0|[1-9]\d*)")
 _NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
 BUILT_IN = "built-in defaults"
 CLI = "CLI options"
@@ -146,9 +147,12 @@ class Generation(StrictModel):
 
 
 class AudioTranscription(StrictModel):
-    """Speech recognition used only when a video has no allowed caption track."""
+    """Speech recognition instead of YouTube captions, when enabled."""
 
     enabled: bool = False
+    # no_captions: only for a video without an allowed caption track. always: for every
+    # video, even when YouTube has captions (they are then not downloaded).
+    when: Literal["no_captions", "always"] = "no_captions"
     executable: str = Field(default=DEFAULT_TRANSCRIBER, min_length=1)
     # tkn-audio-transcriber's own config file; null: its user configuration.
     config: str | None = Field(default=None, min_length=1)
@@ -451,7 +455,7 @@ def _load_layer(path: Path) -> tuple[dict[str, Any], str]:
         hint = f"; {_LEGACY_HINT}" if legacy else ""
         raise ValueError(
             f"invalid configuration {path}: schema_version must be "
-            f'"{CONFIG_SCHEMA_VERSION}" (2.0.x and 2.1.x accepted); got {version!r}{hint}'
+            f'"{CONFIG_SCHEMA_VERSION}" (2.0.x, 2.1.x and 2.2.x accepted); got {version!r}{hint}'
         )
     try:
         _validate_layer(layer)
@@ -609,14 +613,33 @@ def _select(
         origins.update(dict.fromkeys((f"connection.{key}" for key in updates), CLI))
 
     audio_transcription = settings.audio_transcription
-    if overrides.get("transcribe_audio") is not None:
-        audio_transcription = audio_transcription.model_copy(
-            update={"enabled": bool(overrides["transcribe_audio"])}
+    audio_updates: dict[str, Any] = {}
+    if overrides.get("transcribe_audio_always"):
+        audio_updates.update(enabled=True, when="always")
+    elif overrides.get("transcribe_audio") is not None:
+        audio_updates["enabled"] = bool(overrides["transcribe_audio"])
+    if overrides.get("transcription_profile") is not None:
+        audio_updates["profile"] = overrides["transcription_profile"]
+    if audio_updates:
+        try:
+            # Validated like a config file, so a CLI profile must be MODE/NAME too.
+            audio_transcription = AudioTranscription.model_validate(
+                audio_transcription.model_dump() | audio_updates
+            )
+        except ValidationError as exc:
+            raise ValueError(
+                f"invalid audio transcription override: {_validation_message(exc)}"
+            ) from None
+    if "profile" in audio_updates and not audio_transcription.enabled:
+        # Otherwise the profile would be ignored and YouTube's captions used without a word.
+        raise ValueError(
+            "--transcription-profile needs speech recognition: add --transcribe-audio or "
+            "--transcribe-audio-always, or set audio_transcription.enabled to true"
         )
-        origins["audio_transcription.enabled"] = CLI
-    else:
-        origins["audio_transcription.enabled"] = winning_sources.get(
-            ("audio_transcription", "enabled"), BUILT_IN,
+    for key in ("enabled", "when", "profile"):
+        origins[f"audio_transcription.{key}"] = (
+            CLI if key in audio_updates
+            else winning_sources.get(("audio_transcription", key), BUILT_IN)
         )
     if overrides.get("allow_cloud_upload"):
         origins["allow_cloud_upload"] = CLI

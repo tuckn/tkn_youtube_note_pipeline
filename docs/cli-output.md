@@ -69,9 +69,10 @@ creation, or other application side effects.
 
 ## Speech recognition fields
 
-`ingest` and `acquire` accept `--transcribe-audio`, `--no-transcribe-audio` and
-`--allow-cloud-upload`. These options select behavior, not output format. A dry-run
-adds `details.audio_transcription` (`enabled`, `condition`, `profile`, `mode`,
+`ingest` and `acquire` accept `--transcribe-audio`, `--transcribe-audio-always`,
+`--no-transcribe-audio`, `--transcription-profile` and `--allow-cloud-upload`. These
+options select behavior, not output format. A dry-run adds
+`details.audio_transcription` (`enabled`, `when`, `condition`, `profile`, `mode`,
 `language`, `max_duration_seconds`, `cloud_upload_approval_required`,
 `cloud_upload_approved`, `executable`, `executable_found`); it does not run
 tkn-audio-transcriber. A successful acquisition stage adds

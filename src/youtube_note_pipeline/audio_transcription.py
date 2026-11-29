@@ -1,4 +1,7 @@
-"""Speech recognition for videos that have no allowed caption track.
+"""Speech recognition instead of YouTube captions.
+
+It is used for videos that have no allowed caption track, or for every video when
+audio_transcription.when is always.
 
 The audio is downloaded with the bundled yt-dlp and recognized by the separate
 tkn-audio-transcriber CLI; its segments become captions JSON3, so the rest of the
@@ -409,9 +412,14 @@ def transcribe(
 def planned(options: AudioTranscription, allow_cloud_upload: bool) -> dict[str, Any]:
     """Side-effect-free description for --dry-run; captions are not known yet."""
     executable = find_executable(options.executable)
+    condition = (
+        "always, even when the video has captions" if options.when == "always"
+        else "only when the video has no allowed caption track"
+    )
     return {
         "enabled": options.enabled,
-        "condition": "only when the video has no allowed caption track",
+        "when": options.when,
+        "condition": condition,
         "profile": options.profile,
         "mode": options.mode,
         "language": options.language,

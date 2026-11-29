@@ -125,12 +125,24 @@ def _transcription_options(parser: argparse.ArgumentParser) -> None:
     switch = parser.add_mutually_exclusive_group()
     switch.add_argument(
         "--transcribe-audio", dest="transcribe_audio", action="store_true", default=None,
-        help="when no caption track is allowed, download the audio and transcribe it with "
-        "tkn-audio-transcriber (overrides audio_transcription.enabled)",
+        help="download the audio and transcribe it with tkn-audio-transcriber when no caption "
+        "track is allowed (or always, with audio_transcription.when: always); overrides "
+        "audio_transcription.enabled",
+    )
+    switch.add_argument(
+        "--transcribe-audio-always", dest="transcribe_audio_always", action="store_true",
+        default=None,
+        help="transcribe the audio even when YouTube has captions, in this run only "
+        "(audio_transcription enabled with when: always)",
     )
     switch.add_argument(
         "--no-transcribe-audio", dest="transcribe_audio", action="store_false",
-        help="never fall back to speech recognition in this run",
+        help="never use speech recognition in this run",
+    )
+    parser.add_argument(
+        "--transcription-profile", metavar="MODE/NAME",
+        help="use this tkn-audio-transcriber profile (local/NAME or cloud/NAME) in this run "
+        "instead of audio_transcription.profile",
     )
     parser.add_argument(
         "--allow-cloud-upload", action="store_true", default=None,
@@ -303,6 +315,8 @@ def _resolved(args: argparse.Namespace) -> Any:
             "prompt_profile",
             "state_dir",
             "transcribe_audio",
+            "transcribe_audio_always",
+            "transcription_profile",
             "allow_cloud_upload",
         )
     }

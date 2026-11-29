@@ -447,6 +447,79 @@ def test_captions_still_win_when_transcription_is_enabled(tmp_path, youtube, tra
     assert youtube.audio_calls == [] and transcriber.calls == []
 
 
+CAPTION_TRACKS = {"ja": [{"ext": "json3", "url": "https://example.com/captions"}]}
+
+
+def test_always_transcribes_a_video_that_has_captions(
+    tmp_path, monkeypatch, youtube, transcriber,
+):
+    from unittest.mock import Mock
+
+    youtube.info["automatic_captions"] = deepcopy(CAPTION_TRACKS)
+    monkeypatch.setattr(
+        "youtube_note_pipeline.raw.select_caption", Mock(side_effect=AssertionError),
+    )
+    manifest_path = acquire(
+        URL, tmp_path / "raw", [], transcription=options(transcriber, when="always"),
+    )
+    manifest = read(manifest_path)
+    assert manifest["status"] == "success"
+    assert manifest["schema_version"] == "1.1"
+    assert manifest["caption"]["kind"] == "transcribed"
+    assert manifest["transcription"]["profile"] == "local/gpu-quality"
+    assert validate_manifest(manifest_path) == []
+    # YouTube's captions are neither selected nor downloaded.
+    assert youtube.caption_downloads == 0
+    assert len(youtube.audio_calls) == 1
+    # The saved metadata still lists the caption tracks YouTube offered.
+    metadata = read(manifest_path.parent / "metadata.info.json")
+    assert metadata["automatic_captions"] == CAPTION_TRACKS
+
+
+def test_always_does_not_fall_back_to_captions(tmp_path, youtube, transcriber):
+    youtube.info["automatic_captions"] = deepcopy(CAPTION_TRACKS)
+    transcriber.returncode, transcriber.error = 2, "ffmpeg was not found"
+    manifest = read(acquire(
+        URL, tmp_path / "raw", [], transcription=options(transcriber, when="always"),
+    ))
+    assert manifest["status"] == "failure"
+    assert manifest["error"].startswith("speech recognition failed: ")
+    assert youtube.caption_downloads == 0
+
+
+def test_disabled_transcription_uses_captions_whatever_when_says(
+    tmp_path, youtube, transcriber,
+):
+    youtube.info["automatic_captions"] = deepcopy(CAPTION_TRACKS)
+    manifest = read(acquire(URL, tmp_path / "raw", [], transcription=options(
+        transcriber, enabled=False, when="always",
+    )))
+    assert manifest["status"] == "success" and manifest["schema_version"] == "1.0"
+    assert youtube.caption_downloads == 1
+    assert youtube.audio_calls == [] and transcriber.calls == []
+
+
+def test_caption_and_speech_recognition_captures_alternate(tmp_path, youtube, transcriber):
+    youtube.info["automatic_captions"] = deepcopy(CAPTION_TRACKS)
+    raw = tmp_path / "raw"
+    captions = acquire(URL, raw, [], transcription=options(transcriber))
+    always = options(transcriber, when="always")
+    transcribed = acquire(URL, raw, [], transcription=always)
+    assert transcribed != captions
+    assert read(transcribed)["caption"]["kind"] == "transcribed"
+    # The same request again reuses the newest capture without new audio.
+    assert acquire(URL, raw, [], transcription=always) == transcribed
+    # Captions again make a new capture; speech recognition after that reuses the
+    # earlier recognized text instead of downloading the audio again.
+    again = acquire(URL, raw, [], transcription=options(transcriber))
+    assert again not in (captions, transcribed)
+    assert read(again)["caption"]["kind"] == "automatic"
+    back = acquire(URL, raw, [], transcription=always)
+    assert back not in (captions, transcribed, again)
+    assert read(back)["artifacts"]["captions"] == read(transcribed)["artifacts"]["captions"]
+    assert len(youtube.audio_calls) == 1 and youtube.caption_downloads == 2
+
+
 def test_jsonl_is_converted_to_json3_with_speaker_labels():
     data = "\n".join([
         json.dumps({"start": 1.25, "end": 2.0, "text": "  おはよう  ございます "}),
@@ -571,7 +644,7 @@ def isolated_config(tmp_path, monkeypatch):
     return tmp_path, user
 
 
-def write_config(path, audio, version="2.1.0"):
+def write_config(path, audio, version="2.2.0"):
     path.write_text(json.dumps({"schema_version": version, "audio_transcription": audio}),
                     encoding="utf-8")
 
@@ -605,11 +678,86 @@ def test_audio_transcription_settings_and_cli_overrides(isolated_config):
     assert disabled.config.audio_transcription.enabled is False
 
 
+def test_transcribe_always_and_profile_overrides(isolated_config):
+    from youtube_note_pipeline.config import resolve_config
+
+    _, user = isolated_config
+    write_config(user, {"profile": "local/gpu-quality"})
+    resolved = resolve_config()
+    assert resolved.config.audio_transcription.when == "no_captions"
+    resolved = resolve_config(overrides={
+        "transcribe_audio_always": True, "transcription_profile": "cloud/japanese-meeting",
+    })
+    audio = resolved.config.audio_transcription
+    assert (audio.enabled, audio.when, audio.profile, audio.mode) == (
+        True, "always", "cloud/japanese-meeting", "cloud",
+    )
+    for key in ("enabled", "when", "profile"):
+        assert resolved.selection_sources[f"audio_transcription.{key}"] == "CLI options"
+    # A 2.1.x file may set when too, like audio_transcription in 2.0.x files.
+    write_config(user, {"enabled": True, "when": "always"}, version="2.1.0")
+    resolved = resolve_config(overrides={"transcription_profile": "local/cpu-fast"})
+    audio = resolved.config.audio_transcription
+    assert (audio.enabled, audio.when, audio.profile) == (True, "always", "local/cpu-fast")
+    assert resolved.selection_sources["audio_transcription.when"] == str(user)
+    assert resolved.selection_sources["audio_transcription.profile"] == "CLI options"
+    # --no-transcribe-audio still turns speech recognition off for one run.
+    disabled = resolve_config(overrides={"transcribe_audio": False})
+    assert disabled.config.audio_transcription.enabled is False
+    with pytest.raises(ValueError, match="invalid audio transcription override"):
+        resolve_config(overrides={"transcription_profile": "gpu-quality"})
+    # A profile for disabled speech recognition would be ignored without a word.
+    with pytest.raises(ValueError, match="--transcription-profile needs speech recognition"):
+        resolve_config(overrides={
+            "transcribe_audio": False, "transcription_profile": "local/cpu-fast",
+        })
+
+
+def test_cli_profile_override_reaches_the_transcriber_after_approval(
+    isolated_config, youtube, transcriber, capsys,
+):
+    from youtube_note_pipeline import cli
+
+    _, user = isolated_config
+    write_config(user, {
+        "profile": "local/gpu-quality", "executable": str(transcriber.executable),
+    })
+    youtube.info["automatic_captions"] = deepcopy(CAPTION_TRACKS)
+    command = [
+        "acquire", URL, "--transcribe-audio-always",
+        "--transcription-profile", "cloud/azure-ja", "--json", "--quiet",
+    ]
+    assert cli.main(command) == 1
+    (stage,) = json.loads(capsys.readouterr().out)["stages"]
+    assert "--allow-cloud-upload" in stage["details"]["error"]
+    # Neither the audio nor, as a fallback, the captions were downloaded.
+    assert youtube.caption_downloads == 0
+    assert youtube.audio_calls == [] and transcriber.calls == []
+
+    assert cli.main([*command, "--allow-cloud-upload"]) == 0
+    (stage,) = json.loads(capsys.readouterr().out)["stages"]
+    assert stage["details"]["transcription"]["profile"] == "cloud/azure-ja"
+    assert youtube.caption_downloads == 0 and len(youtube.audio_calls) == 1
+    assert transcriber.calls
+    for call in transcriber.calls:
+        assert call.arguments[call.arguments.index("--profile") + 1] == "cloud/azure-ja"
+    assert "--allow-cloud-upload" in transcriber.calls[-1].arguments
+
+    # Without speech recognition the profile would be ignored, so the run stops.
+    assert cli.main([
+        "acquire", URL, "--transcription-profile", "cloud/azure-ja", "--json", "--quiet",
+    ]) != 0
+    captured = capsys.readouterr()
+    assert "--transcription-profile needs speech recognition" in captured.out + captured.err
+    assert youtube.caption_downloads == 0
+
+
 @pytest.mark.parametrize("audio", [
     {"profile": "gpu-quality"},
     {"profile": "remote/x"},
     {"max_duration_seconds": 0},
     {"allow_cloud_upload": True},
+    {"when": "sometimes"},
 ])
 def test_invalid_audio_transcription_settings_are_rejected(isolated_config, audio):
     from youtube_note_pipeline.config import resolve_config
@@ -637,11 +785,22 @@ def test_dry_run_plans_speech_recognition_without_side_effects(
     ]) == 0
     plan = json.loads(capsys.readouterr().out)["details"]["audio_transcription"]
     assert plan == {
-        "enabled": True, "condition": "only when the video has no allowed caption track",
+        "enabled": True, "when": "no_captions",
+        "condition": "only when the video has no allowed caption track",
         "profile": "cloud/azure-ja", "mode": "cloud", "language": None,
         "max_duration_seconds": 7200, "cloud_upload_approval_required": True,
         "cloud_upload_approved": True, "executable": None, "executable_found": False,
     }
+    assert cli.main([
+        "ingest", URL, "--dry-run", "--transcribe-audio-always",
+        "--transcription-profile", "local/gpu-quality", "--json", "--quiet",
+    ]) == 0
+    plan = json.loads(capsys.readouterr().out)["details"]["audio_transcription"]
+    assert (plan["enabled"], plan["when"], plan["profile"], plan["mode"]) == (
+        True, "always", "local/gpu-quality", "local",
+    )
+    assert plan["condition"] == "always, even when the video has captions"
+    assert plan["cloud_upload_approval_required"] is False
     assert not (root / "home").exists()
     assert cli.main(["acquire", URL, "--dry-run", "--json", "--quiet"]) == 0
     assert json.loads(capsys.readouterr().out)["details"]["audio_transcription"]["enabled"] is False
@@ -657,6 +816,17 @@ def test_transcription_switches_are_exclusive_and_only_on_acquiring_commands():
         parser.parse_args(["ingest", URL, "--transcribe-audio", "--no-transcribe-audio"])
     with pytest.raises(SystemExit):
         parser.parse_args(["build-source", "manifest.json", "--transcribe-audio"])
+    args = parser.parse_args([
+        "acquire", URL, "--transcribe-audio-always", "--transcription-profile", "cloud/azure-ja",
+    ])
+    assert args.transcribe_audio_always is True and args.transcribe_audio is None
+    assert args.transcription_profile == "cloud/azure-ja"
+    for other in ("--transcribe-audio", "--no-transcribe-audio"):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["ingest", URL, "--transcribe-audio-always", other])
+    for option in (["--transcribe-audio-always"], ["--transcription-profile", "local/x"]):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["build-source", "manifest.json", *option])
 
 
 def test_local_language_is_a_whisper_code_and_reuse_matches_the_request(
