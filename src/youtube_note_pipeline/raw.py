@@ -9,7 +9,7 @@ import shutil
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from youtube_note_pipeline import __version__
 from youtube_note_pipeline.captions import parse_json3, select_caption
@@ -25,12 +25,16 @@ from youtube_note_pipeline.models import (
 )
 from youtube_note_pipeline.thumbnails import resolve_thumbnail_url, standard_thumbnail_url
 
+if TYPE_CHECKING:
+    from youtube_note_pipeline.audio_transcription import TranscriberSettings
+
 logger = logging.getLogger(__name__)
 
 VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 NO_CAPTION_ERROR = "No allowed complete caption track was available"
 TRANSCRIPTION_SEGMENTS = "transcription.jsonl"
 TRANSCRIPTION_MANIFEST = "transcription.manifest.json"
+TRANSCRIPTION_CORRECTIONS = "transcription.corrections.json"
 # YouTube reports whole seconds; a larger change means the video was edited.
 VIDEO_LENGTH_TOLERANCE_SECONDS = 1
 # Top-level yt-dlp fields that differ between two extractions of an unchanged video.
@@ -217,7 +221,7 @@ def _write_capture(
     refresh: bool,
     dry_run: bool = False,
     thumbnail_url: str | None = None,
-    transcription: tuple[TranscriptionProvenance, bytes, bytes] | None = None,
+    transcription: tuple[TranscriptionProvenance, bytes, bytes, bytes | None] | None = None,
     exact_metadata: bool = False,
 ) -> Path:
     source = video_source(info, canonical_url, thumbnail_url)
@@ -231,16 +235,22 @@ def _write_capture(
         files[caption_name] = caption_data
     provenance = None
     if transcription is not None:
-        provenance, segments, transcriber_manifest = transcription
+        provenance, segments, transcriber_manifest, corrections = transcription
         for name, filename, data in (
             ("transcription_segments", TRANSCRIPTION_SEGMENTS, segments),
             ("transcription_manifest", TRANSCRIPTION_MANIFEST, transcriber_manifest),
+            ("transcription_corrections", TRANSCRIPTION_CORRECTIONS, corrections),
         ):
-            artifacts[name] = _artifact(filename, data)
-            files[filename] = data
+            if data is not None:
+                artifacts[name] = _artifact(filename, data)
+                files[filename] = data
     manifest = RawCaptureManifest(
-        # 1.1 adds the speech recognition provenance; caption captures keep 1.0 unchanged.
-        schema_version="1.1" if provenance else "1.0",
+        # 1.1 adds the speech recognition provenance and 1.2 its correction; caption
+        # captures keep 1.0 and uncorrected speech recognition captures 1.1 unchanged.
+        schema_version=(
+            "1.2" if provenance and provenance.correction
+            else "1.1" if provenance else "1.0"
+        ),
         status="failure" if error else "success",
         captured_at=captured_at,
         tool_version=__version__,
@@ -270,7 +280,12 @@ def _write_capture(
             (temporary / filename).write_bytes(data)
         (temporary / "manifest.json").write_text(
             manifest.model_dump_json(
-                indent=2, exclude=None if provenance else {"transcription"},
+                indent=2,
+                exclude=(
+                    {"transcription"} if provenance is None
+                    else {"transcription": {"correction"}} if provenance.correction is None
+                    else None
+                ),
             ),
             encoding="utf-8",
             newline="\n",
@@ -299,9 +314,14 @@ def _previous_transcription(
     video_root: Path,
     options: AudioTranscription,
     info: dict[str, Any],
-    settings: dict[str, Any],
+    settings: TranscriberSettings,
 ) -> tuple[RawCaptureManifest, Path] | None:
-    """The newest valid speech recognition capture made with the same settings."""
+    """The newest valid speech recognition capture made with the same settings.
+
+    The correction counts too: a capture corrected with another connection, or not
+    corrected, is not reused while correction is enabled, and the other way round.
+    A changed description alone does not make a new correction.
+    """
     from youtube_note_pipeline.audio_transcription import coverage_error, resolved_language
 
     if not video_root.is_dir():
@@ -319,7 +339,10 @@ def _previous_transcription(
             and record.requested_language == resolved_language(
                 options, info, record.audio.language,
             )
-            and record.recognition_settings == settings
+            and record.recognition_settings == settings.recognition
+            and (record.correction.settings() if record.correction else None) == (
+                settings.correction
+            )
             # A video edited to another length (same ID) needs a new transcription.
             and not (
                 duration is not None and previous_duration is not None
@@ -346,7 +369,7 @@ def _acquire_transcription(
     video_id = str(info["id"])
     directory = audio_transcription.work_directory(video_id)
     executable = audio_transcription.require_executable(options)
-    settings = audio_transcription.recognition_settings(executable, options, directory)
+    settings = audio_transcription.transcriber_settings(executable, options, directory)
     previous = None if refresh else _previous_transcription(
         raw_root / video_id, options, info, settings,
     )
@@ -356,10 +379,12 @@ def _acquire_transcription(
         logger.info("Reusing the earlier speech recognition result: %s", path)
         selection = manifest.caption
         caption_data = (path.parent / manifest.artifacts["captions"].filename).read_bytes()
+        corrections = manifest.artifacts.get("transcription_corrections")
         record = (
             manifest.transcription,
             (path.parent / TRANSCRIPTION_SEGMENTS).read_bytes(),
             (path.parent / TRANSCRIPTION_MANIFEST).read_bytes(),
+            (path.parent / corrections.filename).read_bytes() if corrections else None,
         )
     else:
         # Every refusal comes before a failed run's audio is discarded or replaced.
@@ -377,7 +402,7 @@ def _acquire_transcription(
             source_kind="audio_transcription",
         )
         caption_data = result.captions
-        record = (result.provenance, result.segments, result.manifest)
+        record = (result.provenance, result.segments, result.manifest, result.corrections)
     thumbnail_url = resolve_thumbnail_url(video_id)
     manifest_path = _write_capture(
         raw_root, info, canonical_url, caption_data, selection, None, captured_at, refresh,

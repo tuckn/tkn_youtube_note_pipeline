@@ -75,7 +75,7 @@ flowchart LR
 | ---------- | -------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
 | URL        | `youtube.com/watch?v=...`、`m.youtube.com/watch?v=...`、`youtu.be/...`（`t`・`list` などのパラメーターは無視） | `/shorts/...`、`/live/...` の直接指定                |
 | 対象数     | 1回の実行で1本                                                                                                 | プレイリスト・チャンネル一括取得、常駐監視           |
-| 字幕       | YouTube の字幕（手動・自動）。有効にすれば、字幕のない動画や、字幕のある動画でも、音声認識の結果（[字幕のない動画](#字幕のない動画を音声認識で要約する)・[字幕のある動画](#字幕のある動画を音声認識で要約する)） | 字幕の誤りの補正                                     |
+| 字幕       | YouTube の字幕（手動・自動）。有効にすれば、字幕のない動画や、字幕のある動画でも、音声認識の結果（[字幕のない動画](#字幕のない動画を音声認識で要約する)・[字幕のある動画](#字幕のある動画を音声認識で要約する)）。音声認識の結果の固有名詞・用語は、生成AIで直せる（[生成AIで直す](#音声認識の結果を生成aiで直す)） | YouTube の字幕の誤りの補正、言い回し・句読点の整え |
 | 要約の根拠 | 動画タイトル・URL・字幕全文（または音声認識の全文）                                                            | 映像の解析、話し方・声の調子の解析                   |
 | 長さ       | 選択したモデルが一度に扱える量まで                                                                             | 長い動画を分割して要約する処理                       |
 
@@ -206,7 +206,7 @@ values.genai_profiles.codex-gpt62sol.model=gpt-6.2-sol
 selected.source=youtube
 selected.genai_profile=codex-gpt62sol
 winning_sources.generation.default_profile=built-in defaults
-effective_schema_version=2.2.0
+effective_schema_version=2.3.0
 ```
 
 自動処理で JSON が必要な場合は、次のように指定します。
@@ -332,10 +332,29 @@ tkn-youtube-note ingest "<video-url>" --transcribe-audio-always --transcription-
 
 - `--transcribe-audio-always` を付けると、その実行だけ、字幕を選ばず、ダウンロードもせずに、音声認識を使います。常にそうするときは、設定の `audio_transcription.enabled` を `true`、`audio_transcription.when` を `always` にします（既定の `no_captions` は、選べる字幕が1つもないときだけ）。`when: always` の設定のまま、その実行だけ字幕を使うときは、`--no-transcribe-audio` を付けます。
 - 音声認識に失敗しても、字幕には切り替えません。表示された理由を確かめて再実行するか、オプションを外して字幕で取り込みます。
-- ほかの決まり（`--transcription-profile`、動画の長さの上限、`cloud/NAME` の承認、出どころの記録、取得データの再利用、作業フォルダ）は、[字幕のない動画](#字幕のない動画を音声認識で要約する)と同じです。取得データの `manifest.json` は同じく `schema_version` `1.1` で、動画情報（`metadata.info.json`）には、YouTube にあった字幕トラックの一覧が残ります。
+- ほかの決まり（`--transcription-profile`、動画の長さの上限、`cloud/NAME` の承認、出どころの記録、取得データの再利用、作業フォルダ）は、[字幕のない動画](#字幕のない動画を音声認識で要約する)と同じです。取得データの `manifest.json` は同じく `schema_version` `1.1`（[生成AIで直した](#音声認識の結果を生成aiで直す)ときは `1.2`）で、動画情報（`metadata.info.json`）には、YouTube にあった字幕トラックの一覧が残ります。
 - 字幕から作った文字起こしノートがすでにあるときは、`--force` を付けないと、ノートを置き換えずに止まります（`source collision`）。`--force` を付けると、文字起こしノートと要約ノートを、音声認識の結果から作り直します。
 - 音声認識の結果は、字幕で取り込み直した後も再利用します。オプションなしで取り込み直すと字幕の取得データができ、その後にもう一度 `--transcribe-audio-always` で取り込むときは、前の音声認識の結果を使います（音声は取り直しません）。
 - 設定を `when: always` にすると、どの動画でも音声をダウンロードします。字幕だけの取得よりずっと重い通信なので、続けて何本も処理しないでください。
+
+### 音声認識の結果を生成AIで直す
+
+音声認識は、人名・会社名・作品名などの固有名詞をよく聞き誤ります。設定の `audio_transcription.correction.enabled` を `true` にすると（その実行だけなら `--correct-transcript`）、音声認識の後に、tkn-audio-transcriber の `correct`（`transcribe --correct`）で、固有名詞・人名・製品名・専門用語とその表記の誤りを直します。参考テキストには、動画のタイトル・チャンネル名・概要欄を渡します。言い回し・語順・言いよどみ・句読点は直しません。
+
+```shell
+tkn-youtube-note ingest "<video-url>" --transcribe-audio-always --correct-transcript --dry-run   # 計画を確認
+tkn-youtube-note ingest "<video-url>" --transcribe-audio-always --correct-transcript
+```
+
+- 生成AIの接続先は、tkn-audio-transcriber の設定の `genai_profiles` から選びます（この CLI の `genai_profiles` ではありません）。`audio_transcription.correction.genai_profile` に名前を書くか、`null`（既定）なら tkn-audio-transcriber の `generation.genai_profile` を使います。どちらの名前も、`config list` で読んで、音声をダウンロードする前に確かめます。tkn-audio-transcriber は、`correct` のある版が要ります。
+- 生成AIのサービスには、音声認識の本文と、動画のタイトル・チャンネル名・概要欄を送ります（Ollama など `local_only: true` の接続先を除く）。音声は送りません。
+- 直すのは、文字起こしノートと要約ノートの元になる字幕の代わりの本文です。取得データには、音声認識の元の区間（`transcription.jsonl`）と、tkn-audio-transcriber の変換ログ（`transcription.corrections.json`。置換の前後・理由・退けた置換）を残し、`manifest.json`（`schema_version` `1.2`）の `transcription.correction` に、接続先・モデル・置換の数・参考テキストの SHA-256 を記録します。`validate` は、元の区間に変換ログの置換を当てると、字幕の代わりの本文と一致することを確かめます。
+- 文字起こしノートの注記には、生成AIで直したことと接続先が入ります。Frontmatter の `transcriber` は、音声認識のツール・プロファイル・モデルのままです。
+- 直すのに失敗したときは、ノートを作らずに止めます（直さない本文で進めることはしません）。音声認識の結果は作業フォルダに残るので、次の実行では、音声認識をし直さずに、直すところから始めます。その実行だけ直さずに進めるときは、`--no-correct-transcript` を付けます。
+- 取得データは、直すのに使う接続先が同じときだけ再利用します。比べるのは、接続先の名前と、tkn-audio-transcriber の `config list` が示すその `genai_profiles` の設定（provider・モデル・推論の強さ・エンドポイントなど。待機上限と料金は除く）です。接続先を変えたとき、直すのを止めたとき、直し始めたときは、文字起こしし直します（取得データには、tkn-audio-transcriber が直すのに使うファイルが残らないため）。概要欄が変わっただけでは、直し直しません。
+- 前の実行が直した後に失敗していたとき（取得データを保存する前など）は、その実行がこの CLI の作業フォルダに残した記録（`correction.json`）と、接続先・参考テキストが同じときだけ、その結果を使います。違えば、`correct --redo` で直し直します。直さない実行（`--no-correct-transcript`）でその文字起こしを使うときは、`correct --revert` で元に戻してから使います。
+- 認識した音声の長さは、直す前に確かめます。途中で切れた音声の結果は、生成AIに送りません。直している間に tkn-audio-transcriber の `genai_profiles` が変わったときは、記録を残さずに止めます（次の実行で直し直します）。
+- 直した語も、正しいとは限りません。重要な名前・数字は、元の動画で確かめてください。
 
 ### 取得済みの動画を一覧表示する
 
@@ -394,7 +413,7 @@ tkn-youtube-note build-summary "<source-note>" --force             # 生成AIを
 |          | `config list`                                        | 有効な設定と決定元を `key=value` で表示（`--json` で JSON）                                                 |
 
 `acquire`・`import-raw` も `--refresh` に対応し、`build-source`・`build-summary` も `--force` に対応します。
-`ingest`・`acquire` は、音声認識の `--transcribe-audio`・`--transcribe-audio-always`・`--no-transcribe-audio`・`--transcription-profile`・`--allow-cloud-upload` にも対応します。
+`ingest`・`acquire` は、音声認識の `--transcribe-audio`・`--transcribe-audio-always`・`--no-transcribe-audio`・`--transcription-profile`・`--correct-transcript`・`--no-correct-transcript`・`--allow-cloud-upload` にも対応します。
 
 ### 主な共通オプション
 
@@ -414,6 +433,7 @@ tkn-youtube-note build-summary "<source-note>" --force             # 生成AIを
 | `--transcribe-audio` / `--no-transcribe-audio`                       | 音声認識（既定では字幕のない動画だけ）を、その実行だけ有効 / 無効にする（`ingest`・`acquire`） |
 | `--transcribe-audio-always`                                           | 字幕のある動画でも、その実行だけ音声認識を使う（`ingest`・`acquire`。上の2つとは同時に指定できない） |
 | `--transcription-profile <MODE/NAME>`                                 | 音声認識のプロファイル（`local/NAME` か `cloud/NAME`）を、その実行だけ変更（`ingest`・`acquire`。音声認識が有効でなければ止まる） |
+| `--correct-transcript` / `--no-correct-transcript`                    | 音声認識の結果を生成AIで直すかを、その実行だけ変更（`ingest`・`acquire`。`--correct-transcript` は音声認識が有効でなければ止まる） |
 | `--allow-cloud-upload`                                                | `cloud/NAME` の音声認識で、音声の送信をその実行だけ承認する（`ingest`・`acquire`） |
 | `-q` / `--quiet`、`-v` / `--verbose`                                  | 進捗表示を省略 / 詳細な診断情報を表示（同時指定不可）        |
 
@@ -424,7 +444,7 @@ tkn-youtube-note build-summary "<source-note>" --force             # 生成AIを
 
 - `build-summary --dry-run` で生成が必要な場合は、入力・スキーマ・接続設定を検証し、入力ハッシュや token 数の概算を `details.bridge_plan` に表示します。
 - `ingest --dry-run` は字幕を取得しないため、接続設定と要約スキーマの確認までです（token 数の概算は出ません）。
-  音声認識の計画（有効か、使う場面 `when`、プロファイル、送信の承認の要否、tkn-audio-transcriber が見つかるか）は `details.audio_transcription` に出ます。`when` が `no_captions` のときは、字幕の有無が分からないため、実際に音声認識へ進むかは本番まで決まりません（`always` なら、有効なときは必ず進みます）。tkn-audio-transcriber も呼びません。
+  音声認識の計画（有効か、使う場面 `when`、プロファイル、送信の承認の要否、tkn-audio-transcriber が見つかるか、生成AIで直すか `correction`）は `details.audio_transcription` に出ます。`when` が `no_captions` のときは、字幕の有無が分からないため、実際に音声認識へ進むかは本番まで決まりません（`always` なら、有効なときは必ず進みます）。tkn-audio-transcriber も呼びません。
 - `details.action: "require_force"` は「実行すると既存ノートを保護するため停止する」という計画で、終了コードは `1` です。
 
 ### 出力と終了コード
@@ -508,7 +528,7 @@ if ($code -ne 0) { throw "Validation failed (exit $code)" }
 [config.example.yaml](src/youtube_note_pipeline/resources/config.example.yaml) の内容（コメントの一部を省略）です。
 
 ```yaml
-schema_version: "2.2.0"
+schema_version: "2.3.0"
 
 default_source: null
 sources:
@@ -533,6 +553,9 @@ audio_transcription:
   profile: local/local-small
   language: null
   max_duration_seconds: 7200
+  correction:
+    enabled: false
+    genai_profile: null
 
 genai_profiles:
   codex-gpt62sol:
@@ -555,7 +578,7 @@ generation:
 
 | 項目                                    | 内容                                                                                                 |
 | --------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `schema_version`                        | この設定ファイルの形式の版（`"2.2.0"`。2.0.x・2.1.x・2.2.x を読みます。`audio_transcription` は 2.1.0 で、`audio_transcription.when` は 2.2.0 で加わりましたが、それより前の版のファイルにも書けます。ノートの `schemaVersion` とは無関係） |
+| `schema_version`                        | この設定ファイルの形式の版（`"2.3.0"`。2.0.x～2.3.x を読みます。`audio_transcription` は 2.1.0 で、`audio_transcription.when` は 2.2.0 で、`audio_transcription.correction` は 2.3.0 で加わりましたが、それより前の版のファイルにも書けます。ノートの `schemaVersion` とは無関係） |
 | `default_source`                        | `--source` を省略したときに使う source。`null` なら、source が1つのときはそれを使います               |
 | `sources.<name>.raw.dir`                | 取得データの保存先。`list` の検索範囲でもある                                                        |
 | `sources.<name>.source_notes.dir`       | 文字起こしノートの保存先。既存ノートの検索範囲でもある                                               |
@@ -570,6 +593,8 @@ generation:
 | `audio_transcription.profile`           | tkn-audio-transcriber のプロファイル。`local/NAME` か `cloud/NAME` で必ず書く。`cloud/` は実行ごとに `--allow-cloud-upload` が要る。`--transcription-profile` でその実行だけ変えられる |
 | `audio_transcription.language`          | 音声の言語（`ja` など）。`local/NAME` のときだけ使う。`null` は動画情報の言語、それもなければプロファイルの言語。`cloud/NAME` はプロファイルの `locale` を使う |
 | `audio_transcription.max_duration_seconds` | 音声認識する動画の長さの上限（秒）。超える動画と、長さの分からない動画は音声をダウンロードしない |
+| `audio_transcription.correction.enabled` | 音声認識の結果の固有名詞・用語を、生成AIで直すか（[音声認識の結果を生成AIで直す](#音声認識の結果を生成aiで直す)）。`--correct-transcript` / `--no-correct-transcript` でその実行だけ変えられる |
+| `audio_transcription.correction.genai_profile` | 直すのに使う、tkn-audio-transcriber の設定の `genai_profiles` の名前。`null` は tkn-audio-transcriber の `generation.genai_profile` |
 | `genai_profiles.<name>`                 | 生成AIの接続先（次節）                                                                               |
 | `generation.default_profile`            | 既定で使う生成プロファイル                                                                           |
 | `generation.profiles.<name>.genai_profile`  | この生成プロファイルが使う `genai_profiles` の名前                                               |
@@ -683,7 +708,9 @@ YouTube から取り直す必要がなければ、残りの段階だけを個別
 | 症状                                     | 原因と対処                                                                                                                                                                             |
 | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 字幕を取得できない                       | 動画に原語の字幕があるか確認します。別の言語でもよければ `fallback_languages` を設定して再実行します。字幕のない動画は `--transcribe-audio` で音声認識を使えます（[字幕のない動画](#字幕のない動画を音声認識で要約する)）。 |
-| 字幕の固有名詞や作品名が、話している語と違う | YouTube の自動字幕の誤りです。`--transcribe-audio-always` で、字幕の代わりに音声認識の結果を使えます（[字幕のある動画](#字幕のある動画を音声認識で要約する)）。既にノートがあれば `--force` も付けます。 |
+| 字幕の固有名詞や作品名が、話している語と違う | YouTube の自動字幕の誤りです。`--transcribe-audio-always` で、字幕の代わりに音声認識の結果を使えます（[字幕のある動画](#字幕のある動画を音声認識で要約する)）。既にノートがあれば `--force` も付けます。音声認識でも人名などを誤るときは、`--correct-transcript` で、概要欄などを参考に直せます（[生成AIで直す](#音声認識の結果を生成aiで直す)）。 |
+| `genai_profiles.<name> is not defined in tkn-audio-transcriber's config` | 直すのに使う接続先の名前が、tkn-audio-transcriber の設定にありません。`tkn-audio-transcriber config list` で `genai_profiles` を確かめ、`audio_transcription.correction.genai_profile` を直します（この CLI の `genai_profiles` の名前ではありません）。 |
+| `speech recognition failed: ... Correction failed` | 生成AIで直すのに失敗しました。音声認識の結果は残っているので、もう一度実行すると、直すところから始めます。その実行だけ直さずに進めるときは `--no-correct-transcript` を付けます。 |
 | `speech recognition failed: ...`         | 音声認識で止まりました。`was not found` は tkn-audio-transcriber が見つからない（`audio_transcription.executable` を確認）、`--allow-cloud-upload` は `cloud/NAME` の承認がない、`max_duration_seconds` は動画が長すぎる、`tkn-audio-transcriber exited with ...` は tkn-audio-transcriber 側の失敗です。最後の場合は、表示された理由と tkn-audio-transcriber の README を確認し、同じコマンドで再実行すると、ダウンロード済みの音声を使って再開します。 |
 | `HTTP Error 429: Too Many Requests`      | YouTube が取得を制限しています。ブラウザで再生できても字幕取得だけ失敗することがあります。連続実行をやめ、時間を置いて再試行してください。`--force` では解消しません。                 |
 | `source collision` / `summary collision` | 既存ノートと入力・形式が一致しません。`validate` と `--dry-run` で確認し、置き換えてよい場合だけ `--force` を使います。                                                                 |
@@ -759,6 +786,8 @@ YouTube の Web 字幕取得について、「何本まで取得できるか」�
 ```
 
 この取得データの `manifest.json` は `schema_version` が `1.1` で、`caption.kind` が `transcribed`、`caption.source_kind` が `audio_transcription` です。`transcription` に、ツール・版・プロファイル・mode（`local` / `cloud`）・provider・モデル・言語と、ダウンロードした音声の形式・バイト数・SHA-256 を記録します。字幕から作る取得データは `1.0` のままで、`transcription` を持ちません。
+
+[生成AIで直した](#音声認識の結果を生成aiで直す)取得データには、tkn-audio-transcriber の変換ログ `transcription.corrections.json` も加わり、`schema_version` は `1.2` になります。`captions.<language>.json3` は、`transcription.jsonl` に変換ログの置換を当てた本文から作ります。`transcription.correction` に、接続先（`genai_profile`・provider・モデル・推論の強さ）・変換ログの実行 ID・置換と退けた置換の数・参考テキスト（タイトル・チャンネル名・概要欄）の SHA-256 と、再利用の判断に使う接続先の設定（`connection`。`config list` が示す `genai_profiles` の項目から、待機上限と料金を除いたもの）を記録します。`validate` は、変換ログで今当てている実行（`applied`）がこの実行 ID であることと、件数・参考テキストの SHA-256、`transcription.manifest.json` も同じ実行と変換ログを記録していることも確かめます。
 
 `import-raw` で取り込む場合も同じ形式の入力を使います。字幕の言語は `--language` で明示でき、省略時はファイル名 `captions.<language>.json3` か動画情報から判定します。元ファイルは変更しません。
 

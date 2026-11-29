@@ -144,6 +144,17 @@ def _transcription_options(parser: argparse.ArgumentParser) -> None:
         help="use this tkn-audio-transcriber profile (local/NAME or cloud/NAME) in this run "
         "instead of audio_transcription.profile",
     )
+    correction = parser.add_mutually_exclusive_group()
+    correction.add_argument(
+        "--correct-transcript", dest="correct_transcript", action="store_true", default=None,
+        help="correct proper nouns and terms of the recognized text with generative AI "
+        "(tkn-audio-transcriber correct), given the video's title, channel and description; "
+        "overrides audio_transcription.correction.enabled",
+    )
+    correction.add_argument(
+        "--no-correct-transcript", dest="correct_transcript", action="store_false",
+        help="keep the recognized text as it is in this run",
+    )
     parser.add_argument(
         "--allow-cloud-upload", action="store_true", default=None,
         help="approve uploading the audio for a cloud/NAME transcription profile in this run "
@@ -317,6 +328,7 @@ def _resolved(args: argparse.Namespace) -> Any:
             "transcribe_audio",
             "transcribe_audio_always",
             "transcription_profile",
+            "correct_transcript",
             "allow_cloud_upload",
         )
     }

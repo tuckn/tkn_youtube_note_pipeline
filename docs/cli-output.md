@@ -70,15 +70,19 @@ creation, or other application side effects.
 ## Speech recognition fields
 
 `ingest` and `acquire` accept `--transcribe-audio`, `--transcribe-audio-always`,
-`--no-transcribe-audio`, `--transcription-profile` and `--allow-cloud-upload`. These
+`--no-transcribe-audio`, `--transcription-profile`, `--correct-transcript`,
+`--no-correct-transcript` and `--allow-cloud-upload`. These
 options select behavior, not output format. A dry-run adds
 `details.audio_transcription` (`enabled`, `when`, `condition`, `profile`, `mode`,
 `language`, `max_duration_seconds`, `cloud_upload_approval_required`,
-`cloud_upload_approved`, `executable`, `executable_found`); it does not run
+`cloud_upload_approved`, `executable`, `executable_found`, and `correction` with
+`enabled`, `genai_profile` and `reference`); it does not run
 tkn-audio-transcriber. A successful acquisition stage adds
 `details.transcript_source` (`captions` or `speech_recognition`); a speech
 recognition capture also adds `details.transcription` (`tool`, `tool_version`,
-`profile`, `mode`, `provider`, `model`, `language`). `build-source` and
+`profile`, `mode`, `provider`, `model`, `language`, and `correction`: `null`, or
+`genai_profile`, `provider`, `model`, `reasoning_effort`, `change_count` and
+`rejected_count` when generative AI corrected the text). `build-source` and
 `build-summary` stage details add `transcript_source`, and `list` items add
 `capture.transcript_source`. Failed speech recognition keeps the acquisition
 contract: `stages[].details.error` starts with `speech recognition failed:`.

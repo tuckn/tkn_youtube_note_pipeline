@@ -7,11 +7,16 @@ import re
 import uuid
 from pathlib import Path
 
-from youtube_note_pipeline.audio_transcription import coverage_error
+from youtube_note_pipeline.audio_transcription import (
+    TranscriptionError,
+    apply_corrections,
+    coverage_error,
+    jsonl_to_json3,
+)
 from youtube_note_pipeline.captions import parse_json3, validate_transcript
 from youtube_note_pipeline.contracts import NOTE_VERSIONS, summary_contract
 from youtube_note_pipeline.io import sha256_file
-from youtube_note_pipeline.models import RawCaptureManifest
+from youtube_note_pipeline.models import RawCaptureManifest, TranscriptSegment
 from youtube_note_pipeline.naming import file_uri_to_path
 from youtube_note_pipeline.notes import (
     SOURCE_NOTE_SCHEMA_VERSION,
@@ -21,6 +26,7 @@ from youtube_note_pipeline.notes import (
     split_note,
     summary_section,
     transcript_from_source,
+    transcription_notice,
 )
 from youtube_note_pipeline.raw import canonical_video_url
 from youtube_note_pipeline.sections import section_headings
@@ -184,12 +190,20 @@ def validate_manifest(path: Path) -> list[str]:
     transcribed = manifest.caption is not None and (
         manifest.caption.source_kind == "audio_transcription"
     )
+    corrected = (
+        manifest.transcription is not None and manifest.transcription.correction is not None
+    )
     if transcribed or manifest.transcription is not None:
         if not transcribed or manifest.transcription is None:
             errors.append("speech recognition captions and transcription provenance must agree")
-        if manifest.schema_version != "1.1":
+        if corrected and manifest.schema_version != "1.2":
+            errors.append(
+                "corrected speech recognition captures must use manifest schema_version 1.2"
+            )
+        if not corrected and manifest.schema_version != "1.1":
             errors.append("speech recognition captures must use manifest schema_version 1.1")
-        for name in ("transcription_segments", "transcription_manifest"):
+        required = ["transcription_segments", "transcription_manifest"]
+        for name in [*required, "transcription_corrections"] if corrected else required:
             if manifest.status == "success" and name not in manifest.artifacts:
                 errors.append(f"speech recognition capture is missing the {name} artifact")
         if manifest.transcription is not None:
@@ -198,16 +212,87 @@ def validate_manifest(path: Path) -> list[str]:
             )
             if coverage:
                 errors.append(coverage)
+    if not corrected and "transcription_corrections" in manifest.artifacts:
+        errors.append("a transcription_corrections artifact needs the correction provenance")
+    if not corrected and not errors and "transcription_manifest" in manifest.artifacts:
+        try:
+            inner = json.loads(
+                (path.parent / manifest.artifacts["transcription_manifest"].filename).read_bytes()
+            )
+        except (OSError, UnicodeError, ValueError) as exc:
+            errors.append(f"cannot read the transcriber manifest: {exc}")
+        else:
+            if isinstance(inner, dict) and isinstance(inner.get("correction"), dict):
+                errors.append("the transcriber manifest records a correction the captions lack")
     if manifest.status == "success":
         if not manifest.caption or "captions" not in manifest.artifacts:
             errors.append("successful manifest must contain a caption artifact")
         else:
             caption_path = path.parent / manifest.artifacts["captions"].filename
             try:
-                parse_json3(caption_path.read_bytes())
+                captions = parse_json3(caption_path.read_bytes())
             except (OSError, ValueError) as exc:
                 errors.append(str(exc))
+            else:
+                if corrected and not errors:
+                    errors.extend(_correction_errors(path.parent, manifest, captions))
     return errors
+
+
+def _correction_errors(
+    folder: Path, manifest: RawCaptureManifest, captions: list[TranscriptSegment],
+) -> list[str]:
+    """The captions must be the segments with the log's applied run, the recorded one."""
+    record = manifest.transcription.correction if manifest.transcription else None
+    if record is None:
+        return []
+    try:
+        segments = (folder / manifest.artifacts["transcription_segments"].filename).read_bytes()
+        log = json.loads(
+            (folder / manifest.artifacts["transcription_corrections"].filename).read_bytes()
+        )
+        runs = log.get("runs") if isinstance(log, dict) else None
+        if not isinstance(runs, list):
+            return ["the corrections log has no runs"]
+        applied = [run for run in runs if isinstance(run, dict) and run.get("status") == "applied"]
+        # A superseded or reverted run is history, not the correction in effect.
+        if len(applied) != 1 or applied[0].get("run_id") != record.run_id:
+            return ["the recorded correction run is not the one applied in the corrections log"]
+        run = applied[0]
+        changes, rejected = run.get("changes"), run.get("rejected")
+        contexts = run.get("context_files")
+        if not (
+            isinstance(changes, list) and isinstance(rejected, list)
+            and isinstance(contexts, list) and all(isinstance(item, dict) for item in contexts)
+        ):
+            return ["the corrections run has invalid changes, rejected or context_files"]
+        errors = []
+        recorded = (record.genai_profile, record.provider, record.model, record.reasoning_effort)
+        if recorded != tuple(
+            run.get(key) for key in ("genai_profile", "provider", "model", "reasoning_effort")
+        ):
+            errors.append("the correction provenance does not match its corrections run")
+        if (len(changes), len(rejected)) != (record.change_count, record.rejected_count):
+            errors.append("the correction counts do not match its corrections run")
+        if [item.get("sha256") for item in contexts] != [record.context_sha256]:
+            errors.append("the correction context_sha256 does not match its corrections run")
+        inner = json.loads(
+            (folder / manifest.artifacts["transcription_manifest"].filename).read_bytes()
+        )
+        inner_correction = inner.get("correction") if isinstance(inner, dict) else None
+        inner_outputs = inner.get("outputs") if isinstance(inner, dict) else None
+        inner_log = inner_outputs.get("corrections") if isinstance(inner_outputs, dict) else None
+        if not (
+            isinstance(inner_correction, dict) and inner_correction.get("run_id") == record.run_id
+            and isinstance(inner_log, dict)
+            and inner_log.get("sha256") == manifest.artifacts["transcription_corrections"].sha256
+        ):
+            errors.append("the transcriber manifest does not record this corrections log")
+        if parse_json3(jsonl_to_json3(apply_corrections(segments, run))) != captions:
+            errors.append("the captions are not the segments with the recorded corrections")
+        return errors
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError, TranscriptionError) as exc:
+        return [f"cannot check the corrections: {exc}"]
 
 
 def validate_source(path: Path, require_transcript: bool = True) -> list[str]:
@@ -272,7 +357,7 @@ def validate_source_against_manifest(source: Path, manifest_path: Path) -> list[
     errors = validate_source(source)
     try:
         manifest = RawCaptureManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
-        metadata, _ = split_note(source.read_text(encoding="utf-8"))
+        metadata, body = split_note(source.read_text(encoding="utf-8"))
         source_video_id, _ = canonical_video_url(str(metadata.get("url") or ""))
         if source_video_id != manifest.video.video_id:
             errors.append("source URL does not match manifest video ID")
@@ -285,6 +370,11 @@ def validate_source_against_manifest(source: Path, manifest_path: Path) -> list[
             metadata.get("transcriber") != manifest.transcription.description()
         ):
             errors.append("source transcriber does not match the manifest transcription")
+        if manifest.transcription is not None and (
+            transcription_notice(manifest.transcription) not in body
+        ):
+            # Whether and with which AI the text was corrected can change the notice alone.
+            errors.append("source notice does not match the manifest transcription")
         errors.extend(
             validate_transcript(transcript, expected, caption_tail_reference(manifest))
         )

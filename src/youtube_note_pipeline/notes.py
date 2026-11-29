@@ -11,7 +11,12 @@ from typing import Any
 import yaml
 
 from youtube_note_pipeline.captions import render_transcript
-from youtube_note_pipeline.models import RawCaptureManifest, TranscriptSegment, VideoSource
+from youtube_note_pipeline.models import (
+    RawCaptureManifest,
+    TranscriptionProvenance,
+    TranscriptSegment,
+    VideoSource,
+)
 from youtube_note_pipeline.naming import path_to_file_uri
 from youtube_note_pipeline.sections import section_headings
 from youtube_note_pipeline.summary_resources import (
@@ -28,11 +33,24 @@ SPEECH_RECOGNITION = "speech-recognition"
 TRANSCRIPTION_FIELDS = ("transcriptSource", "transcriber")
 
 
-def speech_recognition_notice(transcriber: str) -> str:
-    return (
+def speech_recognition_notice(transcriber: str, corrector: str | None = None) -> str:
+    notice = (
         "> [!NOTE]\n"
         f"> この文字起こしは、YouTube の字幕ではなく、音声認識（{transcriber}）から作りました。"
-        "数字・固有名詞などの聞き取りの誤りを含むことがあります。"
+    )
+    if corrector:
+        notice += (
+            f"固有名詞・用語の表記は、生成AI（{corrector}）が動画のタイトル・チャンネル名・"
+            "概要欄を参考に直しました。"
+        )
+    return notice + "数字・固有名詞などの聞き取りの誤りを含むことがあります。"
+
+
+def transcription_notice(transcription: TranscriptionProvenance) -> str:
+    """The notice of a transcript note made from this speech recognition capture."""
+    correction = transcription.correction
+    return speech_recognition_notice(
+        transcription.description(), correction.description() if correction else None,
     )
 
 
@@ -146,7 +164,7 @@ def render_source(
             f"transcriptSource: {SPEECH_RECOGNITION}",
             f"transcriber: {yaml_quote(transcriber)}",
         ]
-        notice = [speech_recognition_notice(transcriber), ""]
+        notice = [transcription_notice(manifest.transcription), ""]
     frontmatter = [
         "---",
         "type: transcript",

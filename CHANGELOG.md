@@ -63,6 +63,32 @@
   そのまま読めます（`when` も書けます）。書き換えは要りません。`config list` の `selected_from` には
   `audio_transcription.when`・`audio_transcription.profile` の決定元が、`--dry-run` の `details.audio_transcription` には
   `when` が加わりました。
+- 音声認識の結果の固有名詞・人名・製品名・専門用語とその表記の誤りを、生成AIで直せるようにしました。
+  設定の `audio_transcription.correction.enabled`、または実行ごとの `--correct-transcript` /
+  `--no-correct-transcript`（`ingest`・`acquire`）で切り替えます（既定は無効）。音声認識は人名・会社名などをよく
+  聞き誤り、その誤りが要約に入るためです。
+  - 直すのは tkn-audio-transcriber の `correct`（`transcribe --correct`）で、この CLI では直す処理を持ちません。
+    参考テキストに、動画のタイトル・チャンネル名・概要欄を渡します。言い回し・句読点は直しません。
+    接続先は tkn-audio-transcriber の設定の `genai_profiles` から選び、`audio_transcription.correction.genai_profile`
+    （`null` は tkn-audio-transcriber の `generation.genai_profile`）で決めます。名前は音声を取る前に確かめます。
+    tkn-audio-transcriber は `correct` のある版が要ります。
+  - 生成AIのサービスへは、音声認識の本文とタイトル・チャンネル名・概要欄を送ります（`local_only` の接続先を除く）。
+  - 取得データには、音声認識の元の区間（`transcription.jsonl`）に加え、変換ログ（`transcription.corrections.json`）を残し、
+    字幕の代わりの本文は、区間に変換ログの置換を当てて作ります。`manifest.json` は `schema_version` `1.2` で、
+    `transcription.correction` に接続先・モデル・置換の数・参考テキストの SHA-256 を記録します。直さない取得データは
+    `1.1` のままです。`validate` は、区間に置換を当てると本文と一致することを確かめます。
+  - 文字起こしノートの注記に、生成AIで直したことと接続先を書きます。ノートの `schemaVersion` と `transcriber` は変わりません。
+  - 直すのに失敗したときは、ノートを作らずに止めます。音声認識の結果は作業フォルダに残り、次の実行では直すところから
+    始めます。前の試みが直した結果は、この CLI が作業フォルダに残した記録と接続先・参考テキストが同じときだけ使い、
+    違えば直し直します（`correct --redo`）。直さない実行でその文字起こしを使うときは、`correct --revert` で元に戻します。
+  - 音声認識の後、音声の長さを確かめてから直します（途中で切れた音声の結果は生成AIに送りません）。直している間に
+    tkn-audio-transcriber の接続先の設定が変わったときは、記録を残さずに止めます。
+  - 取得データは、直すのに使う接続先（名前と、`config list` が示すその `genai_profiles` の設定。待機上限と料金は除く）が
+    同じときだけ再利用します。接続先を変えたときや、直すのを始めた・止めたときは、文字起こしし直します。
+  - 文字起こしノートの注記が取得データと合わないとき（直したかどうかや接続先だけが違うとき）は、既存のノートを
+    そのまま使わず、`--force` が要る衝突として扱います。
+    概要欄が変わっただけでは直し直しません。
+- 設定の版を `2.3.0` にしました（`audio_transcription.correction` を追加）。`2.0.x`～`2.2.x` の設定ファイルは書き換えずに読めます。
 
 ### 修正
 
@@ -96,6 +122,8 @@
   日本語の `。` の後には、これまでどおり空白を入れません。既存のノートは、そのまま有効です。
 - 音声認識の結果は句読点が少ないため、区間の境目も文の境目として扱います。長い文を文字数で切って時刻を按分すると、
   段落の時刻が実際とずれ、前後が逆転することがあったためです。字幕から作る段落の区切りは、上の小数点と空白のほかは変わりません。
+- tkn-audio-transcriber の区間データ（JSONL）を、`\n` だけで1件ずつに分けるようにしました。本文に U+2028 などの
+  区切り文字があると、1件が2つに割れて読めなくなっていました（tkn-audio-transcriber と同じ分け方です）。
 
 ### 変更（互換性なし）
 

@@ -578,6 +578,17 @@ def run_acquire(
             "tool": record.tool, "tool_version": record.tool_version,
             "profile": record.profile, "mode": record.mode,
             "provider": record.provider, "model": record.model, "language": record.language,
+            "correction": (
+                {
+                    "genai_profile": record.correction.genai_profile,
+                    "provider": record.correction.provider,
+                    "model": record.correction.model,
+                    "reasoning_effort": record.correction.reasoning_effort,
+                    "change_count": record.correction.change_count,
+                    "rejected_count": record.correction.rejected_count,
+                }
+                if record.correction else None
+            ),
         }
     return StageResult(manifest, status, details)
 

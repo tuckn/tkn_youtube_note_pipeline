@@ -26,10 +26,10 @@ from youtube_note_pipeline.summary_resources import (
 
 APP_DIRECTORY = "youtube_note_pipeline"
 DEFAULT_CONFIG_RESOURCE = "resources/config.example.yaml"
-CONFIG_SCHEMA_VERSION = "2.2.0"
-# 2.1.0 added audio_transcription and 2.2.0 audio_transcription.when; 2.0.x and 2.1.x
-# files remain valid as written.
-_SUPPORTED_SCHEMA_VERSION = re.compile(r"2\.[012]\.(0|[1-9]\d*)")
+CONFIG_SCHEMA_VERSION = "2.3.0"
+# 2.1.0 added audio_transcription, 2.2.0 audio_transcription.when and 2.3.0
+# audio_transcription.correction; earlier 2.x files remain valid as written.
+_SUPPORTED_SCHEMA_VERSION = re.compile(r"2\.[0-3]\.(0|[1-9]\d*)")
 _NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
 BUILT_IN = "built-in defaults"
 CLI = "CLI options"
@@ -146,6 +146,19 @@ class Generation(StrictModel):
     profiles: dict[str, GenerationProfile] = Field(default_factory=_default_generation_profiles)
 
 
+class TranscriptCorrection(StrictModel):
+    """Correct proper nouns and terms of the recognized text with generative AI.
+
+    tkn-audio-transcriber's correct does the work, with the video's title, channel and
+    description as reference text; the wording is never changed.
+    """
+
+    enabled: bool = False
+    # A genai_profiles name in tkn-audio-transcriber's config; null: its
+    # generation.genai_profile.
+    genai_profile: str | None = Field(default=None, min_length=1)
+
+
 class AudioTranscription(StrictModel):
     """Speech recognition instead of YouTube captions, when enabled."""
 
@@ -161,6 +174,7 @@ class AudioTranscription(StrictModel):
     # null: the language in the video metadata.
     language: str | None = Field(default=None, min_length=1)
     max_duration_seconds: int = Field(default=7200, gt=0, le=86400)
+    correction: TranscriptCorrection = Field(default_factory=TranscriptCorrection)
 
     @field_validator("profile")
     @classmethod
@@ -455,7 +469,7 @@ def _load_layer(path: Path) -> tuple[dict[str, Any], str]:
         hint = f"; {_LEGACY_HINT}" if legacy else ""
         raise ValueError(
             f"invalid configuration {path}: schema_version must be "
-            f'"{CONFIG_SCHEMA_VERSION}" (2.0.x, 2.1.x and 2.2.x accepted); got {version!r}{hint}'
+            f'"{CONFIG_SCHEMA_VERSION}" (2.0.x to 2.3.x accepted); got {version!r}{hint}'
         )
     try:
         _validate_layer(layer)
@@ -620,6 +634,10 @@ def _select(
         audio_updates["enabled"] = bool(overrides["transcribe_audio"])
     if overrides.get("transcription_profile") is not None:
         audio_updates["profile"] = overrides["transcription_profile"]
+    if overrides.get("correct_transcript") is not None:
+        audio_updates["correction"] = audio_transcription.correction.model_dump() | {
+            "enabled": bool(overrides["correct_transcript"]),
+        }
     if audio_updates:
         try:
             # Validated like a config file, so a CLI profile must be MODE/NAME too.
@@ -636,10 +654,20 @@ def _select(
             "--transcription-profile needs speech recognition: add --transcribe-audio or "
             "--transcribe-audio-always, or set audio_transcription.enabled to true"
         )
+    if overrides.get("correct_transcript") and not audio_transcription.enabled:
+        raise ValueError(
+            "--correct-transcript needs speech recognition: add --transcribe-audio or "
+            "--transcribe-audio-always, or set audio_transcription.enabled to true"
+        )
     for key in ("enabled", "when", "profile"):
         origins[f"audio_transcription.{key}"] = (
             CLI if key in audio_updates
             else winning_sources.get(("audio_transcription", key), BUILT_IN)
+        )
+    for key in ("enabled", "genai_profile"):
+        origins[f"audio_transcription.correction.{key}"] = (
+            CLI if key == "enabled" and "correction" in audio_updates
+            else winning_sources.get(("audio_transcription", "correction", key), BUILT_IN)
         )
     if overrides.get("allow_cloud_upload"):
         origins["allow_cloud_upload"] = CLI

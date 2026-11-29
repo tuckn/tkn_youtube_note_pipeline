@@ -43,6 +43,36 @@ class AudioDownload(StrictModel):
     language: str | None = None
 
 
+class CorrectionProvenance(StrictModel):
+    """The generative AI run that corrected proper nouns and terms (schema 1.2).
+
+    The captions are the recognized segments with this run's replacements applied; the
+    segments themselves keep the recognized text.
+    """
+
+    genai_profile: str
+    provider: str | None = None
+    model: str | None = None
+    reasoning_effort: str | None = None
+    # run_id in the transcriber's corrections log, whose changes made the captions.
+    run_id: str
+    change_count: int = Field(ge=0)
+    rejected_count: int = Field(ge=0)
+    # The reference text (title, channel and description) given to the AI.
+    context_sha256: str
+    # The genai_profiles entry as tkn-audio-transcriber's config list showed it, without
+    # timeout_seconds and pricing; a capture is reused only while it is the same.
+    connection: dict[str, Any] = Field(default_factory=dict)
+
+    def settings(self) -> dict[str, Any]:
+        """The correction settings that decide whether a capture is reused."""
+        return {"genai_profile": self.genai_profile, "connection": self.connection}
+
+    def description(self) -> str:
+        parts = [self.genai_profile, self.provider, self.model]
+        return " ".join(part for part in parts if part)
+
+
 class TranscriptionProvenance(StrictModel):
     """Which speech recognition produced captions that YouTube did not provide."""
 
@@ -62,6 +92,8 @@ class TranscriptionProvenance(StrictModel):
     # config list values); a capture is reused only while they are the same.
     recognition_settings: dict[str, Any] = Field(default_factory=dict)
     audio: AudioDownload
+    # Present only when generative AI corrected the recognized text (schema 1.2).
+    correction: CorrectionProvenance | None = None
 
     def description(self) -> str:
         parts = [self.tool, self.tool_version, self.profile, self.provider, self.model]

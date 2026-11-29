@@ -1,5 +1,6 @@
 """Speech recognition fallback, without YouTube or real speech recognition."""
 
+import hashlib
 import json
 from copy import deepcopy
 from pathlib import Path
@@ -14,6 +15,7 @@ from yt_dlp.utils import DownloadError
 from youtube_note_pipeline import audio_transcription
 from youtube_note_pipeline.audio_transcription import (
     TranscriptionError,
+    apply_corrections,
     download_audio,
     jsonl_to_json3,
 )
@@ -39,6 +41,12 @@ SEGMENTS = [
     {"index": 3, "start": 6.0, "end": 9.0, "text": "91%まで下がりました"},
     {"index": 4, "start": 9.0, "end": 11.5, "text": "次に具体例です"},
 ]
+# tkn-audio-transcriber genai_profiles as config list reports them.
+GENAI_PROFILES = {
+    "codex-high": {"provider": "codex", "model": "gpt-6.2-sol", "reasoning_effort": "high",
+                   "timeout_seconds": 1800},
+    "claude-default": {"provider": "claude-code", "model": None},
+}
 
 
 @pytest.fixture
@@ -109,7 +117,86 @@ def transcriber(monkeypatch, tmp_path):
         planned_profile=None, recorded_profile=None, unchanged=False, audio_duration=12.0,
         config_calls=[], locale="ja-JP", config_error=None,
         endpoint="https://example.cognitiveservices.azure.com/",
+        # The correction: (segment index, before, after) replacements the AI returns.
+        changes=[], correction_calls=[], correction_error=None, during_recognition=None,
+        genai_profile="codex-high", genai_profiles=deepcopy(GENAI_PROFILES), generations=0,
+        # Called after a generation, as if the config were edited while the AI answered.
+        during_correction=None, reverts=0,
     )
+
+    def connection(name):
+        # Like tkn-genai-bridge: an omitted provider is codex.
+        profile = state.genai_profiles[name]
+        return {"provider": profile.get("provider", "codex"), "model": profile.get("model"),
+                "reasoning_effort": profile.get("reasoning_effort")}
+
+    def correct(arguments, jsonl, redo):
+        """tkn-audio-transcriber correct (if needed, or --redo) on a saved transcript."""
+        name = arguments[arguments.index("--genai-profile") + 1]
+        context = Path(arguments[arguments.index("--context-file") + 1])
+        state.correction_calls.append(SimpleNamespace(
+            arguments=list(arguments), context=context.read_text(encoding="utf-8"), redo=redo,
+        ))
+        log_path = jsonl.with_name("transcript.corrections.json")
+        outputs = {"jsonl": str(jsonl), "corrections": str(log_path)}
+        log = (
+            json.loads(log_path.read_text(encoding="utf-8")) if log_path.exists()
+            else {"schema_version": 1, "transcript": jsonl.name, "runs": []}
+        )
+        current = next((run for run in log["runs"] if run["status"] == "applied"), None)
+        if current is not None and not redo:
+            if "transcribe" in arguments:  # transcribe --correct corrects only if needed.
+                return {"status": "unchanged", "reason": "already_corrected",
+                        "run_id": current["run_id"], "outputs": outputs}
+            return "The transcript is already corrected; use --redo"
+        if state.correction_error:
+            return None
+        data = jsonl.read_bytes()
+        rows = {row["index"]: row for row in map(json.loads, data.decode("utf-8").splitlines())}
+        changes = []
+        for index, before, after in state.changes:
+            text = rows[index]["text"]
+            offsets = [i for i in range(len(text)) if text.startswith(before, i)]
+            changes.append({
+                "segment_index": index, "start": rows[index]["start"],
+                "end": rows[index]["end"], "before": before, "after": after,
+                "kind": "proper_noun", "reason": "test", "offsets": offsets,
+            })
+        for run in log["runs"]:
+            if run["status"] == "applied":
+                run["status"] = "superseded"
+        run_id = f"run-{len(log['runs']) + 1}"
+        log["runs"].append({
+            "run_id": run_id, "status": "applied",
+            "base_jsonl_sha256": hashlib.sha256(data).hexdigest(), "genai_profile": name,
+            **connection(name),
+            "context_files": [{"path": str(context),
+                               "sha256": hashlib.sha256(context.read_bytes()).hexdigest()}],
+            "changes": changes, "rejected": [],
+        })
+        log_path.write_text(json.dumps(log, ensure_ascii=False), encoding="utf-8")
+        state.generations += 1
+        if state.during_correction:
+            state.during_correction()
+        # Like the real CLI, the manifest records the corrections log in effect.
+        manifest_path = jsonl.with_name("transcript.manifest.json")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["correction"] = {"run_id": run_id, "genai_profile": name}
+        manifest.setdefault("outputs", {})["corrections"] = log_record(log_path)
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        return {"status": "corrected", "run_id": run_id, "outputs": outputs,
+                "change_count": len(changes)}
+
+    def correction_plan(arguments):
+        name = arguments[arguments.index("--genai-profile") + 1]
+        values = connection(name)
+        return {"genai_profile": name, "provider": values["provider"],
+                "model": values["model"], "local_only": False, "status": "planned",
+                "network_calls": 0}
+
+    def failed(message):
+        payload = {"status": "failed", "error": {"type": "X", "message": message}}
+        return SimpleNamespace(returncode=2, stdout=json.dumps(payload).encode())
 
     def config_list(arguments, cwd):
         state.config_calls.append(SimpleNamespace(arguments=list(arguments), cwd=Path(cwd)))
@@ -125,10 +212,42 @@ def transcriber(monkeypatch, tmp_path):
                       "azure_speech_endpoint": state.endpoint}
         payload = {"active_mode": mode, "active_profile": name,
                    "values": {key: {"value": value, "source": "test"}
-                              for key, value in values.items()}}
+                              for key, value in values.items()},
+                   "generation": {"genai_profile": state.genai_profile},
+                   "genai_profiles": state.genai_profiles}
         return SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode())
 
+    def log_record(path):
+        data = path.read_bytes()
+        return {"path": path.name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+    def revert(jsonl):
+        log_path = jsonl.with_name("transcript.corrections.json")
+        log = json.loads(log_path.read_text(encoding="utf-8"))
+        for run in log["runs"]:
+            if run["status"] == "applied":
+                run["status"] = "reverted"
+        log_path.write_text(json.dumps(log, ensure_ascii=False), encoding="utf-8")
+        manifest_path = jsonl.with_name("transcript.manifest.json")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["correction"] = None
+        manifest["outputs"]["corrections"] = log_record(log_path)
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        state.reverts += 1
+        return {"status": "reverted", "outputs": {"jsonl": str(jsonl)}}
+
     def run(arguments, cwd, stdout, env, check):
+        if "correct" in arguments:
+            state.calls.append(SimpleNamespace(arguments=list(arguments), cwd=Path(cwd), env=env))
+            jsonl = Path(arguments[arguments.index("correct") + 1])
+            if "--revert" in arguments:
+                return SimpleNamespace(returncode=0, stdout=json.dumps(revert(jsonl)).encode())
+            result = correct(arguments, jsonl, redo="--redo" in arguments)
+            if result is None:
+                return failed(state.correction_error)
+            if isinstance(result, str):
+                return failed(result)
+            return SimpleNamespace(returncode=0, stdout=json.dumps(result).encode())
         if "transcribe" not in arguments:
             assert arguments[1:5] == ["--json", "--quiet", "config", "list"]
             return config_list(arguments, cwd)
@@ -148,33 +267,51 @@ def transcriber(monkeypatch, tmp_path):
             # tkn-audio-transcriber 0.18.0: --language is a local-only option.
             payload = {"status": "failed", "error": {"message": "language is a local-only option"}}
             return SimpleNamespace(returncode=2, stdout=json.dumps(payload).encode())
-        if "--dry-run" in arguments and not state.unchanged:
+        # Its own completed outputs are reused, as the real CLI does.
+        unchanged = state.unchanged or Path(outputs["manifest"]).exists()
+        if "--dry-run" in arguments and not unchanged:
             payload = {"status": "planned", "outputs": outputs, "plan": {
                 "mode": mode, "profile": state.planned_profile or profile,
                 "cloud_upload_approval_required": mode == "cloud",
                 "cloud_upload_approved": False,
             }}
+            if "--correct" in arguments:
+                payload["correction"] = correction_plan(arguments)
             return SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode())
         output.mkdir(parents=True, exist_ok=True)
-        Path(outputs["jsonl"]).write_text(
-            "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in state.segments),
-            encoding="utf-8",
-        )
-        recorded = {"mode": mode, "profile": state.recorded_profile or profile}
-        settings = {}
-        if mode == "cloud":
-            recorded["locale"] = state.locale
-        else:
-            language = arguments.index("--language") + 1 if "--language" in arguments else None
-            settings["language"] = arguments[language] if language else "ja"
-        Path(outputs["manifest"]).write_text(json.dumps({
-            "schema_version": 4, "tool": "tkn-audio-transcriber", "tool_version": "0.18.0",
-            "provider": "faster-whisper", "provenance": recorded,
-            "model": {"requested": "large-v3"}, "settings": settings,
-            "decoded_audio": {"duration_seconds": state.audio_duration},
-        }), encoding="utf-8")
-        status = "unchanged" if state.unchanged else "created"
+        if state.during_recognition and "--dry-run" not in arguments:
+            state.during_recognition()
+        if not Path(outputs["manifest"]).exists():
+            Path(outputs["jsonl"]).write_text(
+                "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in state.segments),
+                encoding="utf-8",
+            )
+            recorded = {"mode": mode, "profile": state.recorded_profile or profile}
+            settings = {}
+            if mode == "cloud":
+                recorded["locale"] = state.locale
+            else:
+                language = (
+                    arguments.index("--language") + 1 if "--language" in arguments else None
+                )
+                settings["language"] = arguments[language] if language else "ja"
+            Path(outputs["manifest"]).write_text(json.dumps({
+                "schema_version": 4, "tool": "tkn-audio-transcriber", "tool_version": "0.18.0",
+                "provider": "faster-whisper", "provenance": recorded,
+                "model": {"requested": "large-v3"}, "settings": settings,
+                "decoded_audio": {"duration_seconds": state.audio_duration},
+            }), encoding="utf-8")
+        status = "unchanged" if unchanged else "created"
         payload = {"status": status, "segment_count": len(state.segments), "outputs": outputs}
+        if "--correct" in arguments:
+            if "--dry-run" in arguments:
+                payload["correction"] = correction_plan(arguments)
+            else:
+                result = correct(arguments, Path(outputs["jsonl"]), redo=False)
+                if result is None:
+                    # The transcript stays saved; only the correction failed.
+                    return failed(f"Correction failed; {state.correction_error}")
+                payload["correction"] = result
         return SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode("utf-8"))
 
     monkeypatch.setattr(audio_transcription.subprocess, "run", run)
@@ -644,7 +781,7 @@ def isolated_config(tmp_path, monkeypatch):
     return tmp_path, user
 
 
-def write_config(path, audio, version="2.2.0"):
+def write_config(path, audio, version="2.3.0"):
     path.write_text(json.dumps({"schema_version": version, "audio_transcription": audio}),
                     encoding="utf-8")
 
@@ -758,6 +895,8 @@ def test_cli_profile_override_reaches_the_transcriber_after_approval(
     {"max_duration_seconds": 0},
     {"allow_cloud_upload": True},
     {"when": "sometimes"},
+    {"correction": {"genai_profile": ""}},
+    {"correction": {"model": "gpt-6.2-sol"}},
 ])
 def test_invalid_audio_transcription_settings_are_rejected(isolated_config, audio):
     from youtube_note_pipeline.config import resolve_config
@@ -790,6 +929,8 @@ def test_dry_run_plans_speech_recognition_without_side_effects(
         "profile": "cloud/azure-ja", "mode": "cloud", "language": None,
         "max_duration_seconds": 7200, "cloud_upload_approval_required": True,
         "cloud_upload_approved": True, "executable": None, "executable_found": False,
+        "correction": {"enabled": False, "genai_profile": None,
+                       "reference": "the video's title, channel and description"},
     }
     assert cli.main([
         "ingest", URL, "--dry-run", "--transcribe-audio-always",
@@ -827,6 +968,14 @@ def test_transcription_switches_are_exclusive_and_only_on_acquiring_commands():
     for option in (["--transcribe-audio-always"], ["--transcription-profile", "local/x"]):
         with pytest.raises(SystemExit):
             parser.parse_args(["build-source", "manifest.json", *option])
+    assert parser.parse_args(["ingest", URL]).correct_transcript is None
+    assert parser.parse_args(["ingest", URL, "--correct-transcript"]).correct_transcript is True
+    args = parser.parse_args(["acquire", URL, "--no-correct-transcript"])
+    assert args.correct_transcript is False
+    with pytest.raises(SystemExit):
+        parser.parse_args(["ingest", URL, "--correct-transcript", "--no-correct-transcript"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["build-source", "manifest.json", "--correct-transcript"])
 
 
 def test_local_language_is_a_whisper_code_and_reuse_matches_the_request(
@@ -1032,3 +1181,585 @@ def test_sentences_joined_into_a_paragraph_keep_a_space_after_a_period():
         assert [item.text for item in group_segments(segments, segment_breaks=breaks)] == [
             "Set the dial to 2. 3 more adjustments.次です。続きです。",
         ]
+
+
+# Speech recognition that YouTube's automatic captions got wrong in the same way.
+CORRECTION_SEGMENTS = [
+    {"index": 1, "start": 0.0, "end": 3.5, "text": "あるふぁの話をします あるふぁは"},
+    {"index": 2, "start": 3.5, "end": 6.0, "text": "田中さんと話します"},
+    {"index": 3, "start": 6.0, "end": 11.5, "text": "次に具体例です"},
+]
+DESCRIPTION = "ゲスト：田仲さん\nALPHAの話をします。"
+
+
+def corrected(transcriber, **correction):
+    return options(transcriber, correction={"enabled": True, **correction})
+
+
+def test_correction_fixes_names_with_the_video_title_and_description(
+    tmp_path, youtube, transcriber,
+):
+    youtube.info.update(description=DESCRIPTION, channel="テストチャンネル")
+    transcriber.segments = CORRECTION_SEGMENTS
+    transcriber.changes = [(1, "あるふぁ", "ALPHA"), (2, "田中", "田仲")]
+    manifest_path = acquire(URL, tmp_path / "raw", [], transcription=corrected(transcriber))
+
+    manifest = read(manifest_path)
+    assert manifest["status"] == "success"
+    assert manifest["schema_version"] == "1.2"
+    assert set(manifest["artifacts"]) == {
+        "metadata", "captions", "transcription_segments", "transcription_manifest",
+        "transcription_corrections",
+    }
+    correction = manifest["transcription"]["correction"]
+    assert correction == {
+        "genai_profile": "codex-high", "provider": "codex", "model": "gpt-6.2-sol",
+        "reasoning_effort": "high", "run_id": "run-1", "change_count": 2,
+        "rejected_count": 0, "context_sha256": correction["context_sha256"],
+        # The genai_profiles entry as written, without timeout_seconds.
+        "connection": {"provider": "codex", "model": "gpt-6.2-sol", "reasoning_effort": "high"},
+    }
+    assert validate_manifest(manifest_path) == []
+    captions = parse_json3((manifest_path.parent / "captions.ja.json3").read_bytes())
+    # Every occurrence in a segment is replaced; the timestamps stay.
+    assert [segment.text for segment in captions] == [
+        "ALPHAの話をします ALPHAは", "田仲さんと話します", "次に具体例です",
+    ]
+    assert [segment.start_ms for segment in captions] == [0, 3500, 6000]
+    # The recognized segments keep the recognized text.
+    segments = (manifest_path.parent / "transcription.jsonl").read_text(encoding="utf-8")
+    assert "あるふぁ" in segments and "ALPHA" not in segments
+
+    # The dry run checks the resolved connection before any recognition; the correction
+    # runs after the recognized audio length is checked.
+    dry_run, recognition, correction_call = transcriber.calls
+    assert "--dry-run" in dry_run.arguments and "--correct" in dry_run.arguments
+    assert "--correct" not in recognition.arguments
+    # correct on the length-checked JSONL: nothing is recognized again.
+    arguments = correction_call.arguments
+    assert "transcribe" not in arguments and arguments[arguments.index("correct") + 1] == (
+        str(tmp_path / "cache" / "audio" / "TESTVID0001" / "transcripts"
+            / "audio_0123456789ab" / "transcript.jsonl")
+    )
+    assert arguments[arguments.index("--profile") + 1] == "local/gpu-quality"
+    assert "--redo" not in arguments
+    for call in (dry_run, correction_call):
+        assert call.arguments[call.arguments.index("--genai-profile") + 1] == "codex-high"
+    (call,) = transcriber.correction_calls
+    assert call.context == (
+        "動画のタイトル: Synthetic pipeline test video\nチャンネル: テストチャンネル\n"
+        f"概要欄:\n{DESCRIPTION}\n"
+    )
+    assert hashlib.sha256(call.context.encode("utf-8")).hexdigest() == (
+        correction["context_sha256"]
+    )
+
+    source = build_source(manifest_path, tmp_path / "source")
+    metadata, body = split_note(source.path.read_text(encoding="utf-8"))
+    # transcriber stays the speech recognition; the notice names the AI that corrected it.
+    assert metadata["transcriber"] == (
+        "tkn-audio-transcriber 0.18.0 local/gpu-quality faster-whisper large-v3"
+    )
+    assert "生成AI（codex-high codex gpt-6.2-sol）" in body.split("## Transcript")[0]
+    assert "ALPHA" in body and "あるふぁ" not in body
+    assert validate_source_against_manifest(source.path, manifest_path) == []
+
+
+def test_correction_failure_stops_and_the_retry_corrects_the_saved_transcript(
+    tmp_path, youtube, transcriber,
+):
+    transcriber.segments = CORRECTION_SEGMENTS
+    transcriber.changes = [(1, "あるふぁ", "ALPHA")]
+    transcriber.correction_error = "generation_failed"
+    failed = read(acquire(URL, tmp_path / "raw", [], transcription=corrected(transcriber)))
+    assert failed["status"] == "failure"
+    assert failed["error"] == (
+        "speech recognition failed: tkn-audio-transcriber exited with 2: generation_failed"
+    )
+    # No uncorrected captions; the recognized transcript waits in the work folder.
+    assert "captions" not in failed["artifacts"]
+    work = tmp_path / "cache" / "audio" / "TESTVID0001"
+    assert (work / "transcripts" / "audio_0123456789ab" / "transcript.jsonl").is_file()
+
+    transcriber.correction_error = None
+    transcriber.unchanged = True  # Its saved transcript is reused, not recognized again.
+    manifest_path = acquire(URL, tmp_path / "raw", [], transcription=corrected(transcriber))
+    manifest = read(manifest_path)
+    assert manifest["status"] == "success" and manifest["schema_version"] == "1.2"
+    assert validate_manifest(manifest_path) == []
+    # Only the correction runs again, on the saved transcript.
+    dry_run, real = transcriber.calls[-2:]
+    assert "--dry-run" in dry_run.arguments and "correct" in real.arguments
+    assert not work.exists()
+
+
+def test_capture_is_reused_only_with_the_same_correction(tmp_path, youtube, transcriber):
+    raw = tmp_path / "raw"
+    transcriber.changes = [(4, "具体例", "具体的な例")]
+    first = acquire(URL, raw, [], transcription=corrected(transcriber))
+    assert acquire(URL, raw, [], transcription=corrected(transcriber)) == first
+    assert len(youtube.audio_calls) == 1
+
+    # A changed description alone does not correct the text again.
+    youtube.info["description"] = "新しい概要欄"
+    updated = acquire(URL, raw, [], transcription=corrected(transcriber))
+    assert updated != first
+    assert read(updated)["transcription"] == read(first)["transcription"]
+    assert read(updated)["artifacts"]["captions"] == read(first)["artifacts"]["captions"]
+    assert validate_manifest(updated) == []
+    assert len(youtube.audio_calls) == 1
+
+    # Another connection, or no correction, makes a new transcription.
+    other = acquire(URL, raw, [], transcription=corrected(
+        transcriber, genai_profile="claude-default",
+    ))
+    assert read(other)["transcription"]["correction"]["genai_profile"] == "claude-default"
+    plain = acquire(URL, raw, [], transcription=options(transcriber))
+    assert read(plain)["schema_version"] == "1.1"
+    assert "correction" not in read(plain)["transcription"]
+    assert "transcription_corrections" not in read(plain)["artifacts"]
+    assert len(youtube.audio_calls) == 3
+    # And a corrected capture is not reused for a run without correction either way.
+    assert acquire(URL, raw, [], transcription=options(transcriber)) == plain
+    assert len(youtube.audio_calls) == 3
+
+
+def test_an_earlier_correction_with_another_connection_is_redone(
+    tmp_path, youtube, transcriber, monkeypatch,
+):
+    from youtube_note_pipeline import raw as raw_module
+
+    failures = iter([RuntimeError("thumbnail lookup failed")])
+
+    def thumbnail(video_id):
+        failure = next(failures, None)
+        if failure:
+            raise failure
+        return f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg"
+
+    monkeypatch.setattr(raw_module, "resolve_thumbnail_url", thumbnail)
+    transcriber.changes = [(4, "具体例", "具体的な例")]
+    # Corrected with claude-default, then failed before the capture was saved.
+    acquire(URL, tmp_path / "raw", [], transcription=corrected(
+        transcriber, genai_profile="claude-default",
+    ))
+    manifest_path = acquire(URL, tmp_path / "raw", [], transcription=corrected(transcriber))
+    manifest = read(manifest_path)
+    assert manifest["status"] == "success"
+    assert manifest["transcription"]["correction"]["genai_profile"] == "codex-high"
+    assert manifest["transcription"]["correction"]["run_id"] == "run-2"
+    assert [call.redo for call in transcriber.correction_calls] == [False, True]
+    redo = transcriber.calls[-1].arguments
+    assert "--redo" in redo
+    assert redo[redo.index("--profile") + 1] == "local/gpu-quality"
+    assert validate_manifest(manifest_path) == []
+    # The transcriber manifest is the one after the redo, which records the new log.
+    saved = read(manifest_path.parent / "transcription.manifest.json")
+    assert saved["correction"]["run_id"] == "run-2"
+
+
+def test_unknown_correction_connection_is_reported_before_download(
+    tmp_path, youtube, transcriber,
+):
+    manifest = read(acquire(URL, tmp_path / "raw", [], transcription=corrected(
+        transcriber, genai_profile="missing",
+    )))
+    assert manifest["status"] == "failure"
+    assert "genai_profiles.missing is not defined in tkn-audio-transcriber's config" in (
+        manifest["error"]
+    )
+    assert youtube.audio_calls == [] and transcriber.calls == []
+    # Without a name in the config either, the transcriber's own default is needed.
+    transcriber.genai_profile = None
+    manifest = read(acquire(URL, tmp_path / "raw", [], transcription=corrected(transcriber)))
+    assert "set audio_transcription.correction.genai_profile" in manifest["error"]
+    assert youtube.audio_calls == []
+
+
+def test_corrected_captions_must_follow_the_corrections_log(tmp_path, youtube, transcriber):
+    transcriber.segments = CORRECTION_SEGMENTS
+    transcriber.changes = [(1, "あるふぁ", "ALPHA")]
+    manifest_path = acquire(URL, tmp_path / "raw", [], transcription=corrected(transcriber))
+    manifest = read(manifest_path)
+    captions = manifest_path.parent / manifest["artifacts"]["captions"]["filename"]
+    original = captions.read_bytes()
+
+    def rewrite(data, **changes):
+        captions.write_bytes(data)
+        edited = deepcopy(manifest)
+        edited["artifacts"]["captions"].update(
+            sha256=hashlib.sha256(data).hexdigest(), bytes=len(data),
+        )
+        edited.update(changes)
+        manifest_path.write_text(json.dumps(edited, ensure_ascii=False), encoding="utf-8")
+
+    # Captions edited back to the recognized text, with matching hashes.
+    rewrite(original.replace("ALPHA".encode(), "あるふぁ".encode()))
+    assert validate_manifest(manifest_path) == [
+        "the captions are not the segments with the recorded corrections",
+    ]
+    rewrite(original, schema_version="1.1")
+    assert validate_manifest(manifest_path) == [
+        "corrected speech recognition captures must use manifest schema_version 1.2",
+    ]
+    without = deepcopy(manifest)
+    del without["transcription"]["correction"]
+    without["schema_version"] = "1.1"
+    manifest_path.write_text(json.dumps(without, ensure_ascii=False), encoding="utf-8")
+    assert validate_manifest(manifest_path) == [
+        "a transcription_corrections artifact needs the correction provenance",
+    ]
+
+
+def test_apply_corrections_checks_the_segments_and_the_offsets():
+    data = "".join(
+        json.dumps(row, ensure_ascii=False) + "\n" for row in CORRECTION_SEGMENTS
+    ).encode("utf-8")
+    text = CORRECTION_SEGMENTS[0]["text"]
+    change = {"segment_index": 1, "before": "あるふぁ", "after": "ALPHA",
+              "offsets": [0, text.index("あるふぁ", 1)]}
+    run = {"base_jsonl_sha256": hashlib.sha256(data).hexdigest(), "changes": [change]}
+    rows = [json.loads(line) for line in apply_corrections(data, run).decode().splitlines()]
+    assert rows[0]["text"] == "ALPHAの話をします ALPHAは"
+    assert rows[1:] == CORRECTION_SEGMENTS[1:]
+    with pytest.raises(TranscriptionError, match="made from other segments"):
+        apply_corrections(data, {**run, "base_jsonl_sha256": "0" * 64})
+    with pytest.raises(TranscriptionError, match="does not match its segment text"):
+        apply_corrections(data, {**run, "changes": [{**change, "offsets": [1]}]})
+    with pytest.raises(TranscriptionError, match="segment that does not exist"):
+        apply_corrections(data, {**run, "changes": [{**change, "segment_index": 9}]})
+
+
+def test_correction_settings_and_cli_overrides(isolated_config):
+    from youtube_note_pipeline.config import resolve_config
+
+    _, user = isolated_config
+    write_config(user, {"enabled": True, "correction": {"genai_profile": "claude-default"}})
+    resolved = resolve_config()
+    correction = resolved.config.audio_transcription.correction
+    assert (correction.enabled, correction.genai_profile) == (False, "claude-default")
+    assert resolved.selection_sources["audio_transcription.correction.enabled"] == (
+        "built-in defaults"
+    )
+    assert resolved.selection_sources["audio_transcription.correction.genai_profile"] == (
+        str(user)
+    )
+    resolved = resolve_config(overrides={"correct_transcript": True})
+    correction = resolved.config.audio_transcription.correction
+    assert (correction.enabled, correction.genai_profile) == (True, "claude-default")
+    assert resolved.selection_sources["audio_transcription.correction.enabled"] == "CLI options"
+
+    write_config(user, {"enabled": True, "correction": {"enabled": True}})
+    assert resolve_config().config.audio_transcription.correction.enabled is True
+    disabled = resolve_config(overrides={"correct_transcript": False})
+    assert disabled.config.audio_transcription.correction.enabled is False
+    # Without speech recognition the correction would be ignored, so the run stops.
+    with pytest.raises(ValueError, match="--correct-transcript needs speech recognition"):
+        resolve_config(overrides={"transcribe_audio": False, "correct_transcript": True})
+    # An older 2.x file has no correction, which stays disabled.
+    write_config(user, {"enabled": True}, version="2.2.0")
+    assert resolve_config().config.audio_transcription.correction.enabled is False
+
+
+def test_dry_run_plans_the_correction(isolated_config, monkeypatch, capsys):
+    from unittest.mock import Mock
+
+    from youtube_note_pipeline import cli
+
+    root, user = isolated_config
+    write_config(user, {
+        "enabled": True, "when": "always", "profile": "local/gpu-quality",
+        "executable": str(root / "missing.exe"),
+    })
+    monkeypatch.setattr(audio_transcription.subprocess, "run", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", Mock(side_effect=AssertionError))
+    assert cli.main(["ingest", URL, "--dry-run", "--correct-transcript", "--json", "--quiet"]) == 0
+    plan = json.loads(capsys.readouterr().out)["details"]["audio_transcription"]
+    assert plan["correction"] == {
+        "enabled": True, "genai_profile": None,
+        "reference": "the video's title, channel and description",
+    }
+
+
+def test_a_line_separator_inside_a_text_does_not_split_a_record():
+    separator = chr(0x2028)
+    rows = [{"index": 1, "start": 0.0, "end": 2.0, "text": f"a{separator}b c"},
+            {"index": 2, "start": 2.0, "end": 3.0, "text": "d"}]
+    data = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode("utf-8")
+    assert separator in data.decode("utf-8")
+    run = {"base_jsonl_sha256": hashlib.sha256(data).hexdigest(), "changes": [
+        {"segment_index": 1, "before": "c", "after": "C", "offsets": [4]},
+    ]}
+    events = json.loads(jsonl_to_json3(apply_corrections(data, run)))["events"]
+    # Two records; the separator is whitespace in the caption text.
+    assert [event["segs"][0]["utf8"] for event in events] == ["a b C", "d"]
+
+
+
+def test_an_earlier_attempt_is_used_only_with_the_same_settings(
+    tmp_path, youtube, transcriber, monkeypatch,
+):
+    from youtube_note_pipeline import raw as raw_module
+
+    transcriber.changes = [(4, "具体例", "具体的な例")]
+    failures = iter([RuntimeError("thumbnail lookup failed")])
+
+    def thumbnail(video_id):
+        failure = next(failures, None)
+        if failure:
+            raise failure
+        return f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg"
+
+    monkeypatch.setattr(raw_module, "resolve_thumbnail_url", thumbnail)
+    # Corrected, then failed before the capture was saved: the work folder stays.
+    failed = read(acquire(URL, tmp_path / "raw", [], transcription=corrected(transcriber)))
+    assert failed["status"] == "failure" and transcriber.generations == 1
+    transcriber.unchanged = True
+    manifest_path = acquire(URL, tmp_path / "raw", [], transcription=corrected(transcriber))
+    # The same settings: its correction is used without asking the AI again.
+    assert transcriber.generations == 1
+    assert [call.redo for call in transcriber.correction_calls] == [False]
+    assert read(manifest_path)["transcription"]["correction"]["run_id"] == "run-1"
+
+
+def test_an_earlier_attempt_with_another_endpoint_is_corrected_again(
+    tmp_path, youtube, transcriber, monkeypatch,
+):
+    from youtube_note_pipeline import raw as raw_module
+
+    failures = iter([RuntimeError("thumbnail lookup failed")])
+
+    def thumbnail(video_id):
+        failure = next(failures, None)
+        if failure:
+            raise failure
+        return f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg"
+
+    monkeypatch.setattr(raw_module, "resolve_thumbnail_url", thumbnail)
+    acquire(URL, tmp_path / "raw", [], transcription=corrected(transcriber))
+    # The same name now points at another resource, which the corrections log cannot show.
+    transcriber.genai_profiles["codex-high"]["azure"] = {"endpoint": "https://other.example/"}
+    transcriber.unchanged = True
+    manifest_path = acquire(URL, tmp_path / "raw", [], transcription=corrected(transcriber))
+    assert transcriber.generations == 2
+    assert [call.redo for call in transcriber.correction_calls] == [False, True]
+    correction = read(manifest_path)["transcription"]["correction"]
+    assert correction["run_id"] == "run-2"
+    assert correction["connection"]["azure"] == {"endpoint": "https://other.example/"}
+
+
+def test_a_connection_change_under_the_same_name_is_not_hidden_by_an_old_capture(
+    tmp_path, youtube, transcriber,
+):
+    raw = tmp_path / "raw"
+    first = acquire(URL, raw, [], transcription=corrected(transcriber))
+    transcriber.genai_profiles["codex-high"]["timeout_seconds"] = 60
+    assert acquire(URL, raw, [], transcription=corrected(transcriber)) == first
+    transcriber.genai_profiles["codex-high"]["model"] = "gpt-6.2-astra"
+    other = acquire(URL, raw, [], transcription=corrected(transcriber))
+    assert other != first
+    assert read(other)["transcription"]["correction"]["model"] == "gpt-6.2-astra"
+    assert len(youtube.audio_calls) == 2
+
+
+def test_a_connection_with_an_omitted_provider_is_accepted(tmp_path, youtube, transcriber):
+    transcriber.genai_profiles["mini"] = {"model": "gpt-6.2-mini"}
+    manifest_path = acquire(URL, tmp_path / "raw", [], transcription=corrected(
+        transcriber, genai_profile="mini",
+    ))
+    correction = read(manifest_path)["transcription"]["correction"]
+    assert (correction["provider"], correction["model"]) == ("codex", "gpt-6.2-mini")
+    assert correction["connection"] == {"model": "gpt-6.2-mini"}
+    assert validate_manifest(manifest_path) == []
+
+
+def test_the_corrections_log_must_have_the_recorded_run_applied(
+    tmp_path, youtube, transcriber,
+):
+    transcriber.changes = [(4, "具体例", "具体的な例")]
+    manifest_path = acquire(URL, tmp_path / "raw", [], transcription=corrected(transcriber))
+    manifest = read(manifest_path)
+    log_path = manifest_path.parent / "transcription.corrections.json"
+    log = read(log_path)
+
+    def rewrite(edited_log, **correction):
+        data = json.dumps(edited_log, ensure_ascii=False).encode("utf-8")
+        log_path.write_bytes(data)
+        edited = deepcopy(manifest)
+        edited["artifacts"]["transcription_corrections"].update(
+            sha256=hashlib.sha256(data).hexdigest(), bytes=len(data),
+        )
+        edited["transcription"]["correction"].update(correction)
+        manifest_path.write_text(json.dumps(edited, ensure_ascii=False), encoding="utf-8")
+
+    superseded = deepcopy(log)
+    superseded["runs"][0]["status"] = "superseded"
+    rewrite(superseded)
+    assert validate_manifest(manifest_path) == [
+        "the recorded correction run is not the one applied in the corrections log",
+    ]
+    rewrite(log, rejected_count=3)
+    assert validate_manifest(manifest_path) == [
+        "the correction counts do not match its corrections run",
+    ]
+    rewrite(log, context_sha256="0" * 64)
+    assert validate_manifest(manifest_path) == [
+        "the correction context_sha256 does not match its corrections run",
+    ]
+    broken = deepcopy(log)
+    broken["runs"][0]["changes"] = 1
+    rewrite(broken)
+    assert validate_manifest(manifest_path) == [
+        "the corrections run has invalid changes, rejected or context_files",
+    ]
+
+
+def test_an_existing_note_with_another_notice_is_not_reused(tmp_path, youtube, transcriber):
+    raw = tmp_path / "raw"
+    plain = acquire(URL, raw, [], transcription=options(transcriber))
+    note = build_source(plain, tmp_path / "source")
+    # No replacement was made, so only the notice tells the two captures apart.
+    corrected_capture = acquire(URL, raw, [], transcription=corrected(transcriber))
+    assert read(corrected_capture)["artifacts"]["captions"] == (
+        read(plain)["artifacts"]["captions"]
+    )
+    assert "source notice does not match the manifest transcription" in (
+        validate_source_against_manifest(note.path, corrected_capture)
+    )
+    with pytest.raises(FileExistsError, match="source collision"):
+        build_source(corrected_capture, tmp_path / "source")
+    rebuilt = build_source(corrected_capture, tmp_path / "source", overwrite=True)
+    assert "生成AI（codex-high codex gpt-6.2-sol）" in rebuilt.path.read_text(encoding="utf-8")
+    assert validate_source_against_manifest(rebuilt.path, corrected_capture) == []
+
+
+
+def test_a_short_transcript_is_not_sent_for_correction(tmp_path, youtube, transcriber):
+    transcriber.audio_duration = 12.0 - 1 - audio_transcription.MAX_AUDIO_GAP_SECONDS
+    youtube.info["duration"] = 12
+    manifest = read(acquire(URL, tmp_path / "raw", [], transcription=corrected(transcriber)))
+    assert manifest["status"] == "failure"
+    assert "transcribed audio ends too far before video end" in manifest["error"]
+    assert transcriber.correction_calls == [] and transcriber.generations == 0
+    # The truncated audio is not reused by the next run.
+    assert not (tmp_path / "cache" / "audio" / "TESTVID0001").exists()
+
+
+def test_an_uncorrected_retry_restores_the_transcript_of_an_earlier_attempt(
+    tmp_path, youtube, transcriber, monkeypatch,
+):
+    from youtube_note_pipeline import raw as raw_module
+
+    transcriber.changes = [(4, "具体例", "具体的な例")]
+    failures = iter([RuntimeError("thumbnail lookup failed")])
+
+    def thumbnail(video_id):
+        failure = next(failures, None)
+        if failure:
+            raise failure
+        return f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg"
+
+    monkeypatch.setattr(raw_module, "resolve_thumbnail_url", thumbnail)
+    acquire(URL, tmp_path / "raw", [], transcription=corrected(transcriber))
+    manifest_path = acquire(URL, tmp_path / "raw", [], transcription=options(transcriber))
+    manifest = read(manifest_path)
+    assert manifest["schema_version"] == "1.1" and transcriber.reverts == 1
+    # The saved transcriber manifest agrees with the uncorrected captions.
+    assert read(manifest_path.parent / "transcription.manifest.json")["correction"] is None
+    captions = parse_json3((manifest_path.parent / "captions.ja.json3").read_bytes())
+    assert captions[-1].text == "次に具体例です"
+    assert validate_manifest(manifest_path) == []
+
+
+def test_a_config_edit_during_the_correction_stops_without_a_record(
+    tmp_path, youtube, transcriber,
+):
+    def edit():
+        transcriber.genai_profiles["codex-high"]["model"] = "gpt-6.2-astra"
+
+    transcriber.during_correction = edit
+    manifest = read(acquire(URL, tmp_path / "raw", [], transcription=corrected(transcriber)))
+    assert manifest["status"] == "failure"
+    assert "changed during the correction; run again" in manifest["error"]
+    work = tmp_path / "cache" / "audio" / "TESTVID0001"
+    assert not (work / "correction.json").exists()
+    # The retry corrects again with the settings it reads now.
+    transcriber.during_correction = None
+    manifest_path = acquire(URL, tmp_path / "raw", [], transcription=corrected(transcriber))
+    correction = read(manifest_path)["transcription"]["correction"]
+    assert correction["model"] == "gpt-6.2-astra" and correction["run_id"] == "run-2"
+    assert transcriber.generations == 2
+
+
+def test_a_corrections_log_with_converted_values_is_rejected():
+    data = "".join(
+        json.dumps(row, ensure_ascii=False) + "\n" for row in CORRECTION_SEGMENTS
+    ).encode("utf-8")
+    base = hashlib.sha256(data).hexdigest()
+    change = {"segment_index": True, "before": "あ", "after": "ア", "offsets": [False]}
+    with pytest.raises(TranscriptionError, match="invalid index, offsets or text"):
+        apply_corrections(data, {"base_jsonl_sha256": base, "changes": [change]})
+    with pytest.raises(TranscriptionError, match="invalid index, offsets or text"):
+        apply_corrections(data, {"base_jsonl_sha256": base, "changes": [
+            {"segment_index": 1, "before": 1, "after": "x", "offsets": [0]},
+        ]})
+    rows = b"[]\n"
+    with pytest.raises(TranscriptionError, match="not a JSON object"):
+        apply_corrections(rows, {"base_jsonl_sha256": hashlib.sha256(rows).hexdigest(),
+                                 "changes": []})
+    with pytest.raises(TranscriptionError, match="not a JSON object"):
+        jsonl_to_json3(b"null\n")
+
+
+
+def test_a_config_edit_during_recognition_stops_before_anything_is_sent(
+    tmp_path, youtube, transcriber,
+):
+    def edit():
+        transcriber.genai_profiles["codex-high"]["provider"] = "claude-code"
+
+    transcriber.during_recognition = edit
+    manifest = read(acquire(URL, tmp_path / "raw", [], transcription=corrected(transcriber)))
+    assert manifest["status"] == "failure"
+    assert "changed before the correction; run again" in manifest["error"]
+    assert transcriber.correction_calls == [] and transcriber.generations == 0
+
+
+def test_corrections_are_checked_on_the_original_text_without_overlaps():
+    rows = [{"index": 1, "start": 0.0, "end": 1.0, "text": "あいう"}]
+    data = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode("utf-8")
+    base = hashlib.sha256(data).hexdigest()
+    overlapping = [
+        {"segment_index": 1, "before": "いう", "after": "えお", "offsets": [1]},
+        {"segment_index": 1, "before": "あえ", "after": "か", "offsets": [0]},
+    ]
+    with pytest.raises(TranscriptionError, match="does not match its segment text"):
+        apply_corrections(data, {"base_jsonl_sha256": base, "changes": overlapping})
+    overlapping[1] = {"segment_index": 1, "before": "あい", "after": "か", "offsets": [0]}
+    with pytest.raises(TranscriptionError, match="two corrections overlap"):
+        apply_corrections(data, {"base_jsonl_sha256": base, "changes": overlapping})
+
+
+def test_an_infinite_segment_time_is_an_invalid_segment():
+    with pytest.raises(TranscriptionError, match="cannot read the transcriber segments"):
+        jsonl_to_json3(b'{"index": 1, "start": 1e999, "end": 2.0, "text": "a"}\n')
+
+
+def test_the_saved_transcriber_manifest_must_record_the_corrections_log(
+    tmp_path, youtube, transcriber,
+):
+    transcriber.changes = [(4, "具体例", "具体的な例")]
+    manifest_path = acquire(URL, tmp_path / "raw", [], transcription=corrected(transcriber))
+    manifest = read(manifest_path)
+    inner_path = manifest_path.parent / "transcription.manifest.json"
+    inner = read(inner_path)
+    inner["correction"]["run_id"] = "run-9"
+    data = json.dumps(inner).encode("utf-8")
+    inner_path.write_bytes(data)
+    manifest["artifacts"]["transcription_manifest"].update(
+        sha256=hashlib.sha256(data).hexdigest(), bytes=len(data),
+    )
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    assert validate_manifest(manifest_path) == [
+        "the transcriber manifest does not record this corrections log",
+    ]
