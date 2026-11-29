@@ -19,6 +19,7 @@ from youtube_note_pipeline.io import sha256_file
 from youtube_note_pipeline.models import RawCaptureManifest, TranscriptSegment
 from youtube_note_pipeline.naming import file_uri_to_path
 from youtube_note_pipeline.notes import (
+    CORRECTION_FIELD,
     SOURCE_NOTE_SCHEMA_VERSION,
     SPEECH_RECOGNITION,
     TRANSCRIPTION_FIELDS,
@@ -326,16 +327,22 @@ def validate_source(path: Path, require_transcript: bool = True) -> list[str]:
         if key in metadata:
             errors.append(f"{key} must not be stored on the source note")
     expected_order = SOURCE_FRONTMATTER_ORDER
-    if any(key in metadata for key in TRANSCRIPTION_FIELDS):
+    if any(key in metadata for key in (*TRANSCRIPTION_FIELDS, CORRECTION_FIELD)):
         if metadata.get("transcriptSource") != SPEECH_RECOGNITION:
             errors.append(f"transcriptSource must be '{SPEECH_RECOGNITION}' when present")
         transcriber = metadata.get("transcriber")
         if not isinstance(transcriber, str) or not transcriber.strip():
             errors.append("transcriber must be a non-empty string with transcriptSource")
+        fields = list(TRANSCRIPTION_FIELDS)
+        if CORRECTION_FIELD in metadata:
+            corrector = metadata.get(CORRECTION_FIELD)
+            if not isinstance(corrector, str) or not corrector.strip():
+                errors.append(f"{CORRECTION_FIELD} must be a non-empty string when present")
+            fields.append(CORRECTION_FIELD)
         position = SOURCE_FRONTMATTER_ORDER.index("generator")
         expected_order = [
             *SOURCE_FRONTMATTER_ORDER[:position],
-            *TRANSCRIPTION_FIELDS,
+            *fields,
             *SOURCE_FRONTMATTER_ORDER[position:],
         ]
     errors.extend(_validate_frontmatter_order(text, expected_order, "source"))
@@ -370,6 +377,9 @@ def validate_source_against_manifest(source: Path, manifest_path: Path) -> list[
             metadata.get("transcriber") != manifest.transcription.description()
         ):
             errors.append("source transcriber does not match the manifest transcription")
+        correction = manifest.transcription.correction if manifest.transcription else None
+        if metadata.get(CORRECTION_FIELD) != (correction.description() if correction else None):
+            errors.append(f"source {CORRECTION_FIELD} does not match the manifest correction")
         if manifest.transcription is not None and (
             transcription_notice(manifest.transcription) not in body
         ):

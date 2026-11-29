@@ -31,6 +31,9 @@ DESCRIPTION_MAX_CHARS = 240
 # Optional source note fields, written only when the transcript came from speech recognition.
 SPEECH_RECOGNITION = "speech-recognition"
 TRANSCRIPTION_FIELDS = ("transcriptSource", "transcriber")
+# After transcriber, only when generative AI corrected the recognized text: the
+# connection (genai_profile, provider and model), for searching notes by it.
+CORRECTION_FIELD = "transcriptCorrector"
 
 
 def speech_recognition_notice(transcriber: str, corrector: str | None = None) -> str:
@@ -164,6 +167,11 @@ def render_source(
             f"transcriptSource: {SPEECH_RECOGNITION}",
             f"transcriber: {yaml_quote(transcriber)}",
         ]
+        correction = manifest.transcription.correction
+        if correction is not None:
+            transcription_lines.append(
+                f"{CORRECTION_FIELD}: {yaml_quote(correction.description())}"
+            )
         notice = [transcription_notice(manifest.transcription), ""]
     frontmatter = [
         "---",

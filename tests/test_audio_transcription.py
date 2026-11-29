@@ -1256,10 +1256,14 @@ def test_correction_fixes_names_with_the_video_title_and_description(
 
     source = build_source(manifest_path, tmp_path / "source")
     metadata, body = split_note(source.path.read_text(encoding="utf-8"))
-    # transcriber stays the speech recognition; the notice names the AI that corrected it.
+    # transcriber stays the speech recognition; transcriptCorrector and the notice name
+    # the AI that corrected it.
     assert metadata["transcriber"] == (
         "tkn-audio-transcriber 0.18.0 local/gpu-quality faster-whisper large-v3"
     )
+    assert metadata["transcriptCorrector"] == "codex-high codex gpt-6.2-sol"
+    assert list(metadata).index("transcriptCorrector") == list(metadata).index("transcriber") + 1
+    assert validate_source(source.path) == []
     assert "生成AI（codex-high codex gpt-6.2-sol）" in body.split("## Transcript")[0]
     assert "ALPHA" in body and "あるふぁ" not in body
     assert validate_source_against_manifest(source.path, manifest_path) == []
@@ -1394,7 +1398,7 @@ def test_corrected_captions_must_follow_the_corrections_log(tmp_path, youtube, t
         manifest_path.write_text(json.dumps(edited, ensure_ascii=False), encoding="utf-8")
 
     # Captions edited back to the recognized text, with matching hashes.
-    rewrite(original.replace("ALPHA".encode(), "あるふぁ".encode()))
+    rewrite(original.replace(b"ALPHA", "あるふぁ".encode()))
     assert validate_manifest(manifest_path) == [
         "the captions are not the segments with the recorded corrections",
     ]
@@ -1623,9 +1627,10 @@ def test_an_existing_note_with_another_notice_is_not_reused(tmp_path, youtube, t
     assert read(corrected_capture)["artifacts"]["captions"] == (
         read(plain)["artifacts"]["captions"]
     )
-    assert "source notice does not match the manifest transcription" in (
-        validate_source_against_manifest(note.path, corrected_capture)
-    )
+    assert "transcriptCorrector" not in split_note(note.path.read_text(encoding="utf-8"))[0]
+    errors = validate_source_against_manifest(note.path, corrected_capture)
+    assert "source notice does not match the manifest transcription" in errors
+    assert "source transcriptCorrector does not match the manifest correction" in errors
     with pytest.raises(FileExistsError, match="source collision"):
         build_source(corrected_capture, tmp_path / "source")
     rebuilt = build_source(corrected_capture, tmp_path / "source", overwrite=True)
@@ -1763,3 +1768,42 @@ def test_the_saved_transcriber_manifest_must_record_the_corrections_log(
     assert validate_manifest(manifest_path) == [
         "the transcriber manifest does not record this corrections log",
     ]
+
+
+
+def test_a_corrector_field_must_be_a_string_in_its_place(tmp_path, youtube, transcriber):
+    manifest_path = acquire(URL, tmp_path / "raw", [], transcription=corrected(transcriber))
+    source = build_source(manifest_path, tmp_path / "source")
+    text = source.path.read_text(encoding="utf-8")
+    line = 'transcriptCorrector: "codex-high codex gpt-6.2-sol"\n'
+    assert line in text
+    # Before transcriber, it is out of order.
+    moved = text.replace(line, "").replace("transcriber:", line + "transcriber:", 1)
+    source.path.write_text(moved, encoding="utf-8")
+    assert "source frontmatter fields are out of order" in validate_source(source.path)
+    source.path.write_text(text.replace(line, 'transcriptCorrector: ""\n'), encoding="utf-8")
+    assert "transcriptCorrector must be a non-empty string when present" in (
+        validate_source(source.path)
+    )
+    # A caption note does not carry it.
+    plain = import_raw(
+        FIXTURES / "metadata.info.json", FIXTURES / "captions.ja.json3", tmp_path / "raw2",
+    )
+    caption_note = build_source(plain, tmp_path / "source2")
+    assert "transcriptCorrector" not in caption_note.path.read_text(encoding="utf-8")
+
+
+def test_only_a_different_corrector_field_makes_a_collision(tmp_path, youtube, transcriber):
+    manifest_path = acquire(URL, tmp_path / "raw", [], transcription=corrected(transcriber))
+    source = build_source(manifest_path, tmp_path / "source")
+    text = source.path.read_text(encoding="utf-8")
+    line = 'transcriptCorrector: "codex-high codex gpt-6.2-sol"\n'
+    # The body notice still names the AI; only the field is missing or different.
+    for edited in (text.replace(line, ""), text.replace(line, 'transcriptCorrector: "other"\n')):
+        source.path.write_text(edited, encoding="utf-8")
+        assert validate_source(source.path) == []
+        assert validate_source_against_manifest(source.path, manifest_path) == [
+            "source transcriptCorrector does not match the manifest correction",
+        ]
+        with pytest.raises(FileExistsError, match="source collision"):
+            build_source(manifest_path, tmp_path / "source")
