@@ -382,7 +382,10 @@ def _targets(args: argparse.Namespace, config: PipelineConfig | None) -> dict[st
             targets[name] = str(getattr(config, name))
     else:
         targets.setdefault("user_config", str(configuration.global_config_path()))
-        targets["cwd_config"] = str(Path.cwd() / ".tkn" / "config.yaml")
+        project = configuration.project_config_path(Path.cwd())
+        # In the home folder both paths name the user config.
+        if project.resolve() != configuration.global_config_path().resolve():
+            targets["cwd_config"] = str(project)
     return targets
 
 

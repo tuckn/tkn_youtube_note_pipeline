@@ -229,7 +229,7 @@ tkn-youtube-note config list --json
 | `generationResolved`       | 最終的に使われる接続先・モデル・待機上限                                                    |
 | `selection_error`          | source が複数あって選べないときなど、`selected` を決められなかった理由                       |
 
-作業フォルダの `./.tkn/config.yaml` も読み込まれるため、想定外の値が出たら[設定の優先順位](#設定の優先順位)を確認してください。
+作業フォルダの `./.tkn/youtube_note_pipeline/config.yaml` も読み込まれるため、想定外の値が出たら[設定の優先順位](#設定の優先順位)を確認してください。
 現在は設定の migration を行わないため `migrated` は `false` です。
 `schema_version` のない設定ファイルは読み込まず、エラーにします。
 
@@ -512,7 +512,7 @@ if ($code -ne 0) { throw "Validation failed (exit $code)" }
 
 1. 組み込みの既定値
 2. ユーザー共通の `~/.tkn/youtube_note_pipeline/config.yaml`
-3. 作業フォルダの `./.tkn/config.yaml`
+3. 作業フォルダの `./.tkn/youtube_note_pipeline/config.yaml`
 4. `--config` で指定したファイル
 5. 個別の CLI オプション
 
@@ -520,6 +520,7 @@ if ($code -ne 0) { throw "Validation failed (exit $code)" }
 - 各ファイルは、統合する前にそれぞれ検証します。`schema_version` がない、知らないキーがある、YAML のキーが重複している、といったファイルはエラーにします（YAML のマージキー `<<` は使えます）。
 - `genai_profiles` の一部の項目（例：別のファイルで定義した Ollama のプロファイルの `ollama.context_tokens`）だけを書き換えるファイルも読めます。provider と固有の設定の組み合わせは、統合した後に検証します。
 - 設定ファイルの相対パスは、**その設定ファイルのフォルダ**を基準に解決します。CLI オプションの相対パスは、コマンドを実行したフォルダが基準です。
+- 前の場所の `./.tkn/config.yaml` は読みません。ホームフォルダで実行すると、作業フォルダの設定はユーザー設定と同じファイルになるため、ユーザー設定として1回だけ読みます。
 - 自動で探す2つのファイルは、なければ読み飛ばします。`--config` で指定したファイルがないときはエラーにします。
 - Bridge の設定ファイル（共有設定・作業フォルダの設定）は読みません。
 

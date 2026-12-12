@@ -277,6 +277,10 @@ def global_config_path() -> Path:
     return user_root() / "config.yaml"
 
 
+def project_config_path(cwd: Path) -> Path:
+    return cwd / ".tkn" / APP_DIRECTORY / "config.yaml"
+
+
 def initialize_user_config(dry_run: bool = False) -> tuple[Path, str]:
     resource = files("youtube_note_pipeline").joinpath(DEFAULT_CONFIG_RESOURCE)
     try:
@@ -727,7 +731,11 @@ def resolve_config(
     sources = [BUILT_IN]
     winning_sources = dict.fromkeys(_setting_paths(values), BUILT_IN)
     source_schema_versions: list[dict[str, Any]] = []
-    candidates = [global_config_path(), current / ".tkn" / "config.yaml"]
+    candidates = [global_config_path()]
+    project = project_config_path(current)
+    # In the home folder both paths name the same file: read it once, as the user config.
+    if project.resolve() != global_config_path().resolve():
+        candidates.append(project)
     if explicit_config is not None:
         explicit = explicit_config.expanduser().absolute()
         if not explicit.is_file():

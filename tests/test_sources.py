@@ -79,12 +79,12 @@ def test_unset_folders_of_a_source_use_the_application_folders(home, tmp_path):
 
 def test_cwd_config_changes_one_folder_of_a_user_source(home, tmp_path):
     write(tmp_path / "user.yaml", {"sources": {"youtube": folders("user")}})
-    cwd_config = write(tmp_path / ".tkn" / "config.yaml", {
+    cwd_config = write(tmp_path / ".tkn" / "youtube_note_pipeline" / "config.yaml", {
         "sources": {"youtube": {"summary_notes": {"dir": "cwd-summary"}}},
     })
     resolved = resolve_config()
     assert resolved.config.raw_root == tmp_path / "user-raw"
-    assert resolved.config.summary_root == tmp_path / ".tkn" / "cwd-summary"
+    assert resolved.config.summary_root == cwd_config.parent / "cwd-summary"
     origins = resolved.winning_sources
     assert origins["sources.youtube.raw.dir"] == str(tmp_path / "user.yaml")
     assert origins["sources.youtube.summary_notes.dir"] == str(cwd_config)

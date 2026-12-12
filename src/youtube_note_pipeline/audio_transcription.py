@@ -389,8 +389,8 @@ def _invoke(arguments: list[str], cwd: Path) -> dict[str, Any]:
     """Run the transcriber; its progress goes to stderr, its JSON result to stdout."""
     environment = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     try:
-        # cwd is the work folder: the transcriber reads ./.tkn/config.yaml as its own
-        # configuration, which is this application's file name too.
+        # cwd is the work folder, so a working-folder configuration of the transcriber
+        # (./.tkn/audio_transcriber/config.yaml) where this command runs is not read.
         completed = subprocess.run(
             arguments, cwd=cwd, stdout=subprocess.PIPE, env=environment, check=False,
         )

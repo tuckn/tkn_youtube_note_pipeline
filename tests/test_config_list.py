@@ -86,7 +86,7 @@ def write_config(path: Path, data: dict) -> None:
 def test_winning_sources_follow_nested_merge_and_selected_cli_profile(tmp_path, monkeypatch):
     user = tmp_path / "user.yaml"
     monkeypatch.setattr("youtube_note_pipeline.config.global_config_path", lambda: user)
-    cwd_config = tmp_path / ".tkn/config.yaml"
+    cwd_config = tmp_path / ".tkn/youtube_note_pipeline/config.yaml"
     explicit = tmp_path / "explicit.yaml"
     write_config(user, {
         "sources": {"youtube": {
@@ -192,6 +192,6 @@ def test_invalid_source_schema_cannot_be_hidden_by_later_layer(tmp_path, monkeyp
     user = tmp_path / "user.yaml"
     monkeypatch.setattr("youtube_note_pipeline.config.global_config_path", lambda: user)
     user.write_text(json.dumps({"schema_version": version}), encoding="utf-8")
-    write_config(tmp_path / ".tkn/config.yaml", {})
+    write_config(tmp_path / ".tkn/youtube_note_pipeline/config.yaml", {})
     with pytest.raises(ValueError, match="schema_version"):
         resolve_config(cwd=tmp_path)

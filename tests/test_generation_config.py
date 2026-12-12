@@ -40,7 +40,7 @@ def test_nested_layers_and_cli_overrides_preserve_other_profiles(isolated):
             "local": {"genai_profile": "local-notes"},
         }},
     })
-    write(root / ".tkn/config.yaml", {
+    write(root / ".tkn/youtube_note_pipeline/config.yaml", {
         "generation": {"profiles": {"local": {"prompt_profile": "default-en"}}},
     })
     explicit = root / "explicit.yaml"
@@ -66,7 +66,9 @@ def test_nested_layers_and_cli_overrides_preserve_other_profiles(isolated):
     assert settings.genai_profiles["codex-high"].timeout_seconds == 1200
     assert settings.generation.profiles["high"].prompt_profile == "default-ja"
     assert resolved.selection_sources["generation_profile"] == "CLI options"
-    assert resolved.selection_sources["prompt_profile"] == str(root / ".tkn/config.yaml")
+    assert resolved.selection_sources["prompt_profile"] == str(
+        root / ".tkn/youtube_note_pipeline/config.yaml"
+    )
     assert resolved.selection_sources["connection.model"] == "CLI options"
 
 
@@ -243,7 +245,7 @@ def test_a_later_file_can_change_part_of_a_provider_specific_profile(isolated):
         "provider": "ollama", "model": "fixture", "local_only": True,
         "ollama": {"base_url": "http://127.0.0.1:11434"},
     }}})
-    write(root / ".tkn/config.yaml", {
+    write(root / ".tkn/youtube_note_pipeline/config.yaml", {
         "genai_profiles": {"local-notes": {"ollama": {"context_tokens": 16384}}},
     })
     profile = resolve_config().settings.genai_profiles["local-notes"]
@@ -254,26 +256,26 @@ def test_a_later_file_can_change_part_of_a_provider_specific_profile(isolated):
 
 def test_genai_profile_fragments_reject_unknown_keys_per_file(isolated):
     root, user = isolated
-    write(root / ".tkn/config.yaml", {
+    write(root / ".tkn/youtube_note_pipeline/config.yaml", {
         "genai_profiles": {"local-notes": {"ollama": {"unknown_setting": 1}}},
     })
     with pytest.raises(ValueError) as raised:
         resolve_config()
     message = str(raised.value)
-    assert str(root / ".tkn/config.yaml") in message
+    assert str(root / ".tkn/youtube_note_pipeline/config.yaml") in message
     assert "genai_profiles.local-notes.ollama.unknown_setting" in message
 
 
 def test_an_invalid_merged_profile_names_the_files(isolated):
     root, user = isolated
     write(user, {"genai_profiles": {"local-notes": {"provider": "codex"}}})
-    write(root / ".tkn/config.yaml", {
+    write(root / ".tkn/youtube_note_pipeline/config.yaml", {
         "genai_profiles": {"local-notes": {"ollama": {"context_tokens": 16384}}},
     })
     with pytest.raises(ValueError, match="ollama settings require the ollama provider") as raised:
         resolve_config()
     assert str(user) in str(raised.value)
-    assert str(root / ".tkn/config.yaml") in str(raised.value)
+    assert str(root / ".tkn/youtube_note_pipeline/config.yaml") in str(raised.value)
 
 
 @pytest.mark.parametrize("options", [
@@ -350,11 +352,13 @@ def test_a_later_file_can_replace_an_invalid_cli_value(isolated):
     write(user, {"genai_profiles": {"codex-default": {"cli": "codex"}}})
     with pytest.raises(ValueError, match="genai_profiles.codex-default.cli"):
         resolve_config()
-    write(root / ".tkn/config.yaml", {
+    write(root / ".tkn/youtube_note_pipeline/config.yaml", {
         "genai_profiles": {"codex-default": {"cli": {"executable": "tools/codex.exe"}}},
     })
     profile = resolve_config().settings.genai_profiles["codex-default"]
-    assert profile.cli.executable == str(root / ".tkn" / "tools" / "codex.exe")
+    assert profile.cli.executable == str(
+        root / ".tkn" / "youtube_note_pipeline" / "tools" / "codex.exe"
+    )
 
 
 def test_yaml_merge_overrides_survive_reuse_and_merge_sources_are_checked(isolated):
@@ -401,7 +405,7 @@ def test_unversioned_profile_only_legacy_config_gets_the_hint(isolated, profile)
 def test_origins_of_dotted_names_are_kept_apart(isolated):
     root, user = isolated
     write(user, {"sources": {"news.en": {"raw": {"dir": "en-raw"}}}})
-    cwd_config = root / ".tkn/config.yaml"
+    cwd_config = root / ".tkn/youtube_note_pipeline/config.yaml"
     write(cwd_config, {"sources": {"news": {"raw": {"dir": "raw"}}}})
     origins = resolve_config(overrides={"source": "news"}).winning_sources
     assert origins["sources.news.en.raw.dir"] == str(user)
@@ -459,3 +463,17 @@ def test_drive_relative_executable_follows_the_config_file(isolated):
     write(user, {"genai_profiles": {"codex-default": {"cli": {"executable": f"{drive}codex.exe"}}}})
     profile = resolve_config().settings.genai_profiles["codex-default"]
     assert profile.cli.executable == str(root / "codex.exe")
+
+
+def test_previous_working_folder_location_is_not_read(isolated):
+    root, _ = isolated
+    write(root / ".tkn/config.yaml", {"another_application": True})
+    assert resolve_config().sources == ["built-in defaults"]
+
+
+def test_home_folder_reads_the_user_config_once(isolated, monkeypatch):
+    root, _ = isolated
+    user = root / ".tkn/youtube_note_pipeline/config.yaml"
+    write(user, {"sources": {"youtube": {}}})
+    monkeypatch.setattr("youtube_note_pipeline.config.global_config_path", lambda: user)
+    assert resolve_config().sources == ["built-in defaults", str(user)]

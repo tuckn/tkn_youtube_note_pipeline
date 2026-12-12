@@ -369,7 +369,7 @@ def test_video_without_captions_is_transcribed_into_a_valid_capture(
         assert call.arguments[call.arguments.index("--profile") + 1] == "local/gpu-quality"
         assert call.arguments[call.arguments.index("--language") + 1] == "ja"
         assert "--allow-cloud-upload" not in call.arguments
-        # Never the caller's folder: the transcriber reads ./.tkn/config.yaml.
+        # Never the caller's folder: the transcriber reads ./.tkn/youtube_note_pipeline/config.yaml.
         assert call.cwd == tmp_path / "cache" / "audio" / "TESTVID0001"
         assert call.env["PYTHONIOENCODING"] == "utf-8"
 

@@ -26,8 +26,8 @@ def test_config_precedence(tmp_path: Path, monkeypatch) -> None:
         "youtube_note_pipeline.config.global_config_path",
         lambda: tmp_path / "missing-global.yaml",
     )
-    cwd_config = tmp_path / ".tkn" / "config.yaml"
-    cwd_config.parent.mkdir()
+    cwd_config = tmp_path / ".tkn" / "youtube_note_pipeline" / "config.yaml"
+    cwd_config.parent.mkdir(parents=True)
     cwd_config.write_text(
         'schema_version: "2.0.0"\n'
         "generation:\n  profiles:\n    default:\n      prompt_profile: default-en\n"
@@ -46,7 +46,7 @@ def test_config_precedence(tmp_path: Path, monkeypatch) -> None:
     )
     assert resolved.config.prompt_profile == "default-ja"
     assert resolved.config.genai_profile == "claude-default"
-    assert resolved.config.raw_root == tmp_path / ".tkn" / "cwd-raw"
+    assert resolved.config.raw_root == cwd_config.parent / "cwd-raw"
     assert resolved.config.source_root == tmp_path / "explicit-source"
     assert resolved.config.summary_root == configured_root / "data" / "summary"
     assert resolved.config.reports_root == configured_root / "state" / "reports"
